@@ -183,9 +183,18 @@ class GitSnapshot:
 
     def tree(self) -> frozenset[str]:
         if self._tree is None:
-            raw = self._git("ls-tree", "-r", "--name-only", "-z", self.head_sha)
-            self._tree = frozenset(p.decode("utf-8", errors="replace")
-                                   for p in raw.split(b"\x00") if p)
+            raw = self._git("ls-tree", "-r", "-z", self.head_sha)
+            paths = set()
+            for entry in raw.split(b"\x00"):
+                meta, tab, name = entry.partition(b"\t")
+                parts = meta.split(b" ")
+                if not tab or len(parts) != 3 or parts[1] != b"blob":
+                    continue  # gitlinks (commit) and anything that is not a blob
+                try:
+                    paths.add(name.decode("utf-8", errors="strict"))
+                except UnicodeDecodeError:
+                    continue
+            self._tree = frozenset(paths)
         return self._tree
 
     def read_lines(self, path: str) -> list[str] | None:

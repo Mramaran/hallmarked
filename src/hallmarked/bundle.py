@@ -102,6 +102,8 @@ class BundleWriter:
             raise ValueError(f"no sealed review for {worker} attempt {attempt}")
         if (worker, attempt) in self._checked:
             raise ValueError(f"check already recorded for {worker} attempt {attempt}")
+        if review is None and check.schema_valid:
+            raise ValueError("a schema-valid check needs its parsed review")
         if review is not None:
             for f in review.findings:
                 self._store_file(src, f.file)
@@ -168,11 +170,26 @@ class BundleSnapshot:
     def changed(self) -> dict[str, list[tuple[int, int]]]:
         return {p: list(rs) for p, rs in self._changed.items()}
 
+    def _stored(self, path: str) -> Path | None:
+        """The stored file for a path, only if it really lives under <root>/snapshot/files."""
+        if not is_safe_path(path):
+            return None
+        base = self.root / "snapshot" / "files"
+        try:
+            if base.resolve() != self.root.resolve() / "snapshot" / "files":
+                return None
+            f = base / path
+            if f.is_symlink() or not f.is_file() or base.resolve() not in f.resolve().parents:
+                return None
+        except (OSError, RuntimeError):
+            return None
+        return f
+
     def read_lines(self, path: str) -> list[str] | None:
         if not is_safe_path(path) or path not in self._tree:
             return None
-        f = self.root / "snapshot" / "files" / path
-        if f.is_symlink() or not f.is_file():
+        f = self._stored(path)
+        if f is None:
             raise LookupError(f"{path} is in the tree but its text was not stored in the bundle")
         return f.read_bytes().decode("utf-8").splitlines()
 
@@ -180,8 +197,8 @@ class BundleSnapshot:
         try:
             files: dict[str, bytes] = {}
             for p in patch_touched_paths(patch):
-                f = self.root / "snapshot" / "files" / p
-                if p in self._tree and f.is_file() and not f.is_symlink():
+                f = self._stored(p) if p in self._tree else None
+                if f is not None:
                     files[p] = f.read_bytes()
             return apply_check(files, patch)
         except (OSError, ValueError):

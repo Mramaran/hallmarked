@@ -227,3 +227,40 @@ def test_unsafe_tree_paths_do_not_corrupt_tree_txt(tmp_path, make_repo):
     snap = GitSnapshot(repo, base, head)
     w = BundleWriter(tmp_path / "b", JOB); w.add_snapshot(snap); w.close()
     assert not any(not is_safe_path(p) for p in BundleSnapshot(tmp_path / "b").tree())
+
+
+def test_gitlink_finding_is_fabricated_and_recheck_reproduces(tmp_path, make_repo, rubric):
+    import subprocess
+    repo, base, head = make_repo(BASE, HEAD)
+    run = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)
+    run("update-index", "--add", "--cacheinfo", f"160000,{head},sub")
+    run("commit", "-q", "-m", "gitlink")
+    snap = GitSnapshot(repo, base, run("rev-parse", "HEAD").stdout.decode().strip())
+    raw = _raw(finding(file="sub", symbols=[]), finding())
+    stored = check_review(raw, snap, rubric)
+    assert stored.findings[0].status.value == "fabricated"
+    assert stored.findings[0].outcomes[-1].name == "file_exists"
+    w = BundleWriter(tmp_path / "b", JOB); w.add_snapshot(snap); w.seal_review("w1", 1, raw)
+    w.add_check("w1", 1, stored, parse_review(raw)[0], snap); w.close()
+    assert check_review(raw, BundleSnapshot(tmp_path / "b"), rubric) == stored
+
+
+def test_valid_check_without_review_raises(tmp_path, snap, rubric):
+    w = BundleWriter(tmp_path / "b", JOB); w.add_snapshot(snap)
+    raw = _raw(finding()); w.seal_review("w1", 1, raw)
+    with pytest.raises(ValueError):
+        w.add_check("w1", 1, check_review(raw, snap, rubric), None, snap)
+
+
+def test_bundle_snapshot_refuses_symlinked_directory_escape(closed_bundle, tmp_path):
+    import shutil
+    root, _, _ = closed_bundle
+    outside = tmp_path / "outside"; outside.mkdir()
+    (outside / "a.py").write_text("SECRET = 1\n")
+    shutil.rmtree(root / "snapshot/files")
+    (root / "snapshot/files").symlink_to(outside, target_is_directory=True)
+    bs = BundleSnapshot(root)
+    with pytest.raises(LookupError):
+        bs.read_lines("a.py")
+    patch = "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-SECRET = 1\n+SECRET = 2\n"
+    assert bs.patch_applies(patch) is False

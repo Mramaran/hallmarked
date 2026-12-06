@@ -117,7 +117,26 @@ def test_read_lines_gitlink_returns_none(make_repo):
     run("commit", "-q", "-m", "gitlink")
     head2 = run("rev-parse", "HEAD").stdout.decode().strip()
     snap = GitSnapshot(repo, base, head2)
-    assert "sub" in snap.tree() and snap.read_lines("sub") is None
+    assert "sub" not in snap.tree() and snap.read_lines("sub") is None
+    assert "a.py" in snap.tree()
+
+
+def test_tree_skips_undecodable_names_and_keeps_symlinks(make_repo):
+    import subprocess
+    repo, base, head = make_repo(BASE, HEAD)
+    run = lambda *a, **k: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, **k)
+    blob = run("hash-object", "-w", "--stdin", input=b"x\n").stdout.decode().strip()
+    run("update-index", "--add", "--cacheinfo", f"100644,{blob},ok.txt")
+    run("update-index", "--add", "--cacheinfo", f"120000,{blob},link")
+    run("commit", "-q", "-m", "more")
+    head2 = run("rev-parse", "HEAD").stdout.decode().strip()
+    snap = GitSnapshot(repo, base, head2)
+    assert {"ok.txt", "link"} <= snap.tree()
+    raw = b"100644 blob " + blob.encode() + b"\tbad\xff.txt\0"
+    run("update-index", "--add", "-z", "--index-info", input=raw)
+    run("commit", "-q", "-m", "bad")
+    snap3 = GitSnapshot(repo, base, run("rev-parse", "HEAD").stdout.decode().strip())
+    assert not any("\ufffd" in p or "bad" in p for p in snap3.tree())
 
 
 def test_diff_prefix_config_cannot_empty_changed(make_repo):
