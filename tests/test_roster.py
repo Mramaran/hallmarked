@@ -1,0 +1,116 @@
+import pytest
+from pydantic import ValidationError
+
+from conftest import RUBRIC_DIR
+from hallmarked.roster import Roster, WorkerSpec, check_roster, load_roster, normalise_model, preflight
+
+
+def roster(*specs, **kw):
+    return Roster(workers=[WorkerSpec(id=i, provider=p, model=m) for i, p, m in specs], **kw)
+
+
+@pytest.mark.parametrize("raw,want", [
+    ("GPT-4.1-Mini", "gpt-4.1-mini"),
+    ("openai/gpt-4.1-mini", "gpt-4.1-mini"),
+    (" OpenAI/GPT-4.1-mini ", "gpt-4.1-mini"),
+    ("meta-llama/llama-3.1-8b", "llama-3.1-8b"),
+    ("gpt-4.1-mini", "gpt-4.1-mini"),
+])
+def test_normalise_model(raw, want):
+    assert normalise_model(raw) == want
+
+
+def test_two_models_two_providers_ok():
+    v = check_roster(roster(("a", "openai", "gpt-4.1-mini"), ("b", "anthropic", "claude-x")), allow_echo=False)
+    assert v.ok and not v.reduced and not v.offline and v.reasons == []
+
+
+def test_same_model_through_two_providers_counts_once():
+    v = check_roster(roster(("a", "openai", "gpt-4.1-mini"), ("b", "openrouter", "openai/gpt-4.1-mini")),
+                     allow_echo=False)
+    assert not v.ok and v.reasons
+
+
+def test_one_provider_not_ok():
+    v = check_roster(roster(("a", "openai", "m1"), ("b", "openai", "m2")), allow_echo=False)
+    assert not v.ok
+
+
+def test_three_slots_two_models_reduced():
+    v = check_roster(roster(("a", "openai", "m1"), ("b", "anthropic", "m2"), ("c", "anthropic", "m2")),
+                     allow_echo=False)
+    assert v.ok and v.reduced
+
+
+def test_three_models_three_slots_not_reduced():
+    v = check_roster(roster(("a", "openai", "m1"), ("b", "anthropic", "m2"), ("c", "gemini", "m3")),
+                     allow_echo=False)
+    assert v.ok and not v.reduced
+
+
+def test_empty_and_single_worker_not_ok():
+    assert not check_roster(roster(), allow_echo=False).ok
+    assert not check_roster(roster(("a", "openai", "m1")), allow_echo=False).ok
+
+
+def test_echo_needs_flag():
+    r = roster(("a", "echo", "echo"), ("b", "echo", "echo2"))
+    v = check_roster(r, allow_echo=False)
+    assert not v.ok and not v.offline and v.reasons
+    v = check_roster(r, allow_echo=True)
+    assert v.ok and v.offline
+
+
+def test_echo_waives_two_provider_rule_only_with_flag():
+    r = roster(("a", "echo", "echo"), ("b", "echo", "echo"), ("c", "echo", "echo"))
+    v = check_roster(r, allow_echo=True)
+    assert v.ok and v.offline and v.reduced
+
+
+def test_worker_ids_validated():
+    with pytest.raises(ValidationError):
+        WorkerSpec(id="bad id!", provider="openai", model="m")
+    with pytest.raises(ValidationError):
+        WorkerSpec(id="", provider="openai", model="m")
+    with pytest.raises(ValidationError):
+        roster(("a", "openai", "m1"), ("a", "anthropic", "m2"))
+
+
+def test_concurrency_defaults_and_override():
+    r = roster(("a", "openai", "m1"), ("b", "cortensor-portal", "m2"))
+    assert r.concurrency_for("cortensor-portal") == 1
+    assert r.concurrency_for("openai") == 2
+    r2 = roster(("a", "openai", "m1"), ("b", "cortensor-portal", "m2"),
+                concurrency={"cortensor-portal": 3, "openai": 1})
+    assert r2.concurrency_for("cortensor-portal") == 3
+    assert r2.concurrency_for("openai") == 1
+    assert r.concurrency == {"cortensor-portal": 1}
+
+
+def test_load_roster_yaml(tmp_path):
+    p = tmp_path / "roster.yaml"
+    p.write_text("workers:\n  - {id: w1, provider: openai, model: m1}\n"
+                 "  - {id: w2, provider: anthropic, model: m2}\nconcurrency: {openai: 4}\n")
+    r = load_roster(p)
+    assert [w.id for w in r.workers] == ["w1", "w2"] and r.concurrency_for("openai") == 4
+
+
+@pytest.mark.slow
+def test_preflight_echo_home_ok(tmp_path):
+    from hallmarked.worker import prepare_home
+    prepare_home(tmp_path / "h", "echo", "echo", RUBRIC_DIR)
+    out = preflight(tmp_path / "h")
+    assert out["ok"] is True and out["failed_checks"] == []
+    assert out["summary"]["ok"] is True
+
+
+@pytest.mark.slow
+def test_preflight_uninitialised_home_does_not_raise(tmp_path):
+    out = preflight(tmp_path / "empty")
+    assert out["ok"] is False and out["failed_checks"] is not None and out.get("reason")
+
+
+def test_preflight_missing_cli_does_not_raise(tmp_path, monkeypatch):
+    monkeypatch.setattr("hallmarked.roster._cli", lambda: str(tmp_path / "nope"))
+    out = preflight(tmp_path)
+    assert out["ok"] is False and out["reason"]
