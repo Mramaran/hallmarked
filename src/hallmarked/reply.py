@@ -5,9 +5,6 @@ import json
 
 from hallmarked.bundle import BundleWriter
 
-_KEY = "no_issues_found"
-
-
 def _is_json(text: str) -> bool:
     try:
         json.loads(text)
@@ -16,13 +13,13 @@ def _is_json(text: str) -> bool:
     return True
 
 
-def extract_review_text(reply: str, agent_name: str = "openminion") -> str:
+def extract_json_text(reply: str, key: str, agent_name: str = "openminion") -> str:
     prefix = f"{agent_name}: "
     rest = reply[len(prefix):] if reply.startswith(prefix) else reply
     if _is_json(rest):  # any complete JSON value (object, list, ...) is left for check_review
         return rest
     decoder = json.JSONDecoder()
-    # the first object carrying no_issues_found wins; the full raw reply is kept beside it
+    # the first object carrying `key` wins; the full raw reply is kept beside it
     pos = rest.find("{")
     while pos != -1:
         try:
@@ -30,10 +27,14 @@ def extract_review_text(reply: str, agent_name: str = "openminion") -> str:
         except ValueError:
             pos = rest.find("{", pos + 1)
             continue
-        if isinstance(obj, dict) and _KEY in obj:
+        if isinstance(obj, dict) and key in obj:
             return rest[pos:end]
         pos = rest.find("{", end)
     return rest
+
+
+def extract_review_text(reply: str, agent_name: str = "openminion") -> str:
+    return extract_json_text(reply, "no_issues_found", agent_name)
 
 
 def record_reply(writer: BundleWriter, worker: str, attempt: int, reply: str, review_text: str,

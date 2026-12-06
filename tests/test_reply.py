@@ -108,3 +108,12 @@ def test_extracted_flag_ignores_leading_whitespace(tmp_path, rubric):
 
 def test_extracted_flag_true_when_prefix_removed(tmp_path, rubric):
     assert _extracted_flag(tmp_path, rubric, "openminion: " + review_with()) is True
+
+
+def test_extract_json_text_by_key_picks_verdicts_object():
+    from hallmarked.reply import extract_json_text
+    verdicts = json.dumps({"verdicts": [{"index": 0, "overall": "uphold"}]})
+    reply = f'openminion: thinking {json.dumps({"draft": 1})} final {verdicts} bye'
+    assert extract_json_text(reply, "verdicts") == verdicts
+    assert extract_json_text(reply, "absent") == reply[len("openminion: "):]
+    assert extract_json_text("bot: " + verdicts, "verdicts", "bot") == verdicts

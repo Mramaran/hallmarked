@@ -4,9 +4,12 @@
 
 The spec is JSON written by the orchestrator:
   job_dir, worker, attempt, provider, model, repo_dir, base_sha, head_sha,
-  rubric_dir, feedback (str|null), message_file (str|null; offline test hook,
+  rubric_dir, skill_dir (str|null; folder whose SKILL.md is the instructions, default rubric_dir),
+  role ("reviewer" default | "judge"), message (str; the whole message of a judge), out_name (str|null;
+  output file stem, default <worker>.attempt<n>), feedback (str|null), message_file (str|null; offline test hook,
   its text is the whole message), turn_timeout_s (float|null; passed to agent.run).
-Output: <job_dir>/out/<worker>.attempt<n>.json with worker, attempt, reply,
+Judges get no snapshot tools and need no repository.
+Output: <job_dir>/out/<out_name>.json with worker, attempt, reply,
 error, stats, run_id, elapsed_s, openminion_version. Exit 0 when a reply was
 written, 1 when an error was written.
 """
@@ -227,6 +230,40 @@ def build_message(feedback: str | None, message_file: str | None) -> str:
     return f"{SKILL_MESSAGE}\n\n{feedback}"
 
 
+ROLES = ("reviewer", "judge")
+
+
+def _skill_dir(spec: dict) -> Path:
+    return Path(spec.get("skill_dir") or spec["rubric_dir"])
+
+
+def out_name(spec: dict) -> str:
+    name = spec.get("out_name") or f"{spec['worker']}.attempt{int(spec['attempt'])}"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+        raise WorkerSetupError(f"unsafe out_name {name!r}")
+    return name
+
+
+def agent_arguments(spec: dict) -> dict:
+    """instructions, tools and message for the Agent turn. Reviewers get the snapshot tools and
+    SKILL_MESSAGE (+ feedback); judges get no tools and the spec's own message."""
+    role = spec.get("role") or "reviewer"
+    if role not in ROLES:
+        raise WorkerSetupError(f"unknown worker role {role!r}")
+    instructions = (_skill_dir(spec) / "SKILL.md").read_text(encoding="utf-8")
+    if role == "judge":
+        message = spec.get("message_file") and build_message(None, spec["message_file"]) or spec.get("message")
+        if not isinstance(message, str) or not message.strip():
+            raise WorkerSetupError("a judge spec needs `message` (or message_file for echo)")
+        return {"instructions": instructions, "tools": [], "message": message}
+    from hallmarked.snapshot import GitSnapshot
+    from hallmarked.tools import build_agent_tools
+
+    src = GitSnapshot(Path(spec["repo_dir"]), spec["base_sha"], spec["head_sha"])
+    return {"instructions": instructions, "tools": build_agent_tools(src),
+            "message": build_message(spec.get("feedback"), spec.get("message_file"))}
+
+
 def run_spec(spec: dict, record: dict) -> None:
     job_dir = Path(spec["job_dir"])
     worker, attempt = spec["worker"], int(spec["attempt"])
@@ -236,20 +273,15 @@ def run_spec(spec: dict, record: dict) -> None:
     os.environ["OPENMINION_HOME"] = str(home)
     log = FindingsLog(job_dir / "findings" / f"{worker}.jsonl")
 
-    prepare_home(home, provider, model, Path(spec["rubric_dir"]), log=log)
-
-    from hallmarked.snapshot import GitSnapshot
-    from hallmarked.tools import build_agent_tools
-
-    src = GitSnapshot(Path(spec["repo_dir"]), spec["base_sha"], spec["head_sha"])
-    instructions = (Path(spec["rubric_dir"]) / "SKILL.md").read_text(encoding="utf-8")
-    message = build_message(spec.get("feedback"), spec.get("message_file"))
+    args = agent_arguments(spec)  # validates the role and message before any setup call
+    prepare_home(home, provider, model, _skill_dir(spec), log=log)
+    instructions, message = args["instructions"], args["message"]
     turn_timeout = spec.get("turn_timeout_s")
     session_id = f"{job_dir.name}-{worker}"
 
     with log.call("agent", "construct", provider, model):
         from openminion import Agent
-        agent = Agent(instructions=instructions, tools=build_agent_tools(src), session_id=session_id)
+        agent = Agent(instructions=instructions, tools=args["tools"], session_id=session_id)
     try:
         with log.call("agent", "run", provider, model) as rec:
             result = agent.run(message, session_id=session_id, timeout_seconds=turn_timeout)
@@ -276,7 +308,7 @@ def main(argv: list[str] | None = None) -> int:
             raise WorkerSetupError("usage: python -m hallmarked.worker SPEC_FILE")
         spec = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
         record["worker"], record["attempt"] = spec["worker"], int(spec["attempt"])
-        out_path = Path(spec["job_dir"]) / "out" / f"{spec['worker']}.attempt{int(spec['attempt'])}.json"
+        out_path = Path(spec["job_dir"]) / "out" / f"{out_name(spec)}.json"
         if spec.get("message_file") and spec["provider"] != "echo":
             raise WorkerSetupError("message_file is an offline test hook and is only honoured for provider 'echo'")
         home = Path(spec["job_dir"]) / "homes" / spec["worker"]
