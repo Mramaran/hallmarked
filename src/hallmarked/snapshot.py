@@ -1,6 +1,7 @@
 """Read-only view of a git repository at a fixed head commit."""
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import tempfile
@@ -11,6 +12,13 @@ IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _SIMPLE_ESCAPES = {"t": "\t", "n": "\n", "r": "\r", '"': '"', "\\": "\\", "a": "\a",
                    "b": "\b", "f": "\f", "v": "\v"}
+
+
+def _git_env(**extra: str) -> dict[str, str]:
+    """Environment that keeps git's behaviour independent of the user's git configuration."""
+    env = dict(os.environ)
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, LC_ALL="C", **extra)
+    return env
 
 
 class SnapshotSource(Protocol):
@@ -118,8 +126,9 @@ def apply_check(files: dict[str, bytes], patch: str) -> bool:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(data)
             done = subprocess.run(
-                ["git", "apply", "--check", "-"], input=patch.encode("utf-8", errors="replace"),
-                capture_output=True, cwd=tmp, check=False,
+                ["git", "apply", "--check", "--whitespace=nowarn", "-"],
+                input=patch.encode("utf-8", errors="replace"), capture_output=True, cwd=tmp,
+                check=False, env=_git_env(GIT_CEILING_DIRECTORIES=str(Path(tmp).parent)),
             )
         return done.returncode == 0
     except (OSError, ValueError):
@@ -167,15 +176,19 @@ class GitSnapshot:
         self.base_sha = self._git("merge-base", base_sha, self.head_sha).decode().strip()
         self.diff = self._git(
             "-c", "diff.noprefix=false", "-c", "core.quotepath=false",
-            "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/",
-            "-U3", self.base_sha, self.head_sha,
+            "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--find-renames",
+            "--diff-algorithm=myers", "--inter-hunk-context=0",
+            "--src-prefix=a/", "--dst-prefix=b/", "-U3", self.base_sha, self.head_sha,
         ).decode("utf-8", errors="replace")
         self._tree: frozenset[str] | None = None
+        self._identifiers: frozenset[str] | None = None
+        self._changed: dict[str, tuple[tuple[int, int], ...]] | None = None
 
     def _git(self, *args: str, stdin: bytes | None = None, ok: tuple[int, ...] = (0,),
              cwd: Path | None = None) -> bytes:
         argv = ["git", *(["-C", str(self.repo_dir)] if cwd is None else []), *args]
-        done = subprocess.run(argv, input=stdin, capture_output=True, cwd=cwd, check=False)
+        done = subprocess.run(argv, input=stdin, capture_output=True, cwd=cwd, check=False,
+                              env=_git_env())
         if done.returncode not in ok:
             err = done.stderr.decode("utf-8", errors="replace").strip()
             raise GitError(f"git {' '.join(args[:3])} failed ({done.returncode}): {err}")
@@ -207,11 +220,15 @@ class GitSnapshot:
         return raw.decode("utf-8", errors="replace").splitlines()
 
     def changed(self) -> dict[str, list[tuple[int, int]]]:
-        return parse_changed(self.diff)
+        if self._changed is None:
+            self._changed = {k: tuple(v) for k, v in parse_changed(self.diff).items()}
+        return {k: list(v) for k, v in self._changed.items()}  # fresh copy: callers cannot mutate the cache
 
     def identifiers(self) -> frozenset[str]:
-        raw = self._git("grep", "-ohIE", IDENT_RE.pattern, self.head_sha, ok=(0, 1))
-        return frozenset(raw.decode("utf-8", errors="replace").split())
+        if self._identifiers is None:
+            raw = self._git("grep", "-ohIE", IDENT_RE.pattern, self.head_sha, ok=(0, 1))
+            self._identifiers = frozenset(raw.decode("utf-8", errors="replace").split())
+        return self._identifiers
 
     def patch_applies(self, patch: str) -> bool:
         try:

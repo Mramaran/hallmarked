@@ -145,3 +145,26 @@ def test_diff_prefix_config_cannot_empty_changed(make_repo):
     for k, v in (("diff.srcPrefix", ""), ("diff.dstPrefix", "")):
         subprocess.run(["git", "-C", str(repo), "config", k, v], check=True)
     assert GitSnapshot(repo, base, head).changed()["a.py"] == [(1, 3)]
+
+
+def test_git_user_config_cannot_change_results(make_repo, tmp_path, monkeypatch):
+    repo, base, head = make_repo(BASE, HEAD)
+    clean = GitSnapshot(repo, base, head)
+    expect_changed, expect_diff = clean.changed(), clean.diff
+    cfg = tmp_path / "gitconfig"
+    cfg.write_text("[apply]\n\twhitespace = error\n[diff]\n\tnoprefix = true\n\trenames = false\n"
+                   "\talgorithm = patience\n\tinterHunkContext = 5\n[core]\n\twhitespace = trailing-space\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(cfg))
+    snap = GitSnapshot(repo, base, head)
+    assert snap.diff == expect_diff and snap.changed() == expect_changed
+    patch = "--- a/keep.py\n+++ b/keep.py\n@@ -1 +1,2 @@\n KEEP = 1\n+X = 1   \n"
+    assert snap.patch_applies(patch) is True
+
+
+def test_changed_and_identifiers_are_cached_and_not_mutable_through_callers(snap):
+    first = snap.identifiers()
+    assert snap.identifiers() is first
+    ch = snap.changed()
+    ch["a.py"].append((99, 100)); ch.pop("a.py")
+    assert snap.changed()["a.py"] == [(1, 3)]
