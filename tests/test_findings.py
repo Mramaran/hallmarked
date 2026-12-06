@@ -63,3 +63,82 @@ def test_run_id_tokens_and_workaround_appear(tmp_path):
 
 def test_scrub_plain_text_unchanged():
     assert scrub("hello") == "hello"
+
+
+def test_log_failure_does_not_mask_real_exception(tmp_path, capsys):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    log = FindingsLog(blocker / "sub" / "f.jsonl")
+    with pytest.raises(RuntimeError, match="real"):
+        with log.call("b", "op", "p", "m"):
+            raise RuntimeError("real")
+    assert "findings" in capsys.readouterr().err.lower()
+
+
+def test_log_failure_does_not_fail_ok_call(tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    log = FindingsLog(blocker / "sub" / "f.jsonl")
+    with log.call("b", "op", "p", "m") as rec:
+        rec["tokens"] = {"in": 1}
+
+
+def test_unserialisable_tokens_do_not_fail_call(tmp_path):
+    log = FindingsLog(tmp_path / "f.jsonl")
+    with log.call("b", "op", "p", "m") as rec:
+        rec["tokens"] = {1, 2}
+        rec["run_id"] = float("nan")
+
+
+def test_every_string_leaf_is_scrubbed(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEMO_API_KEY", "abc123secretvalue")
+    log = FindingsLog(tmp_path / "f.jsonl")
+    with log.call("b", "op", "p", "m") as rec:
+        rec["tokens"] = {"note": ["x abc123secretvalue"]}
+        rec["workaround"] = "Bearer xyz.abc"
+        rec["run_id"] = "sk-proj-AbCdEf1234567890"
+    text = (tmp_path / "f.jsonl").read_text()
+    for s in ("abc123secretvalue", "xyz.abc", "sk-proj-"):
+        assert s not in text
+
+
+def test_config_secrets_masked_in_every_leaf(tmp_path):
+    log = FindingsLog(tmp_path / "f.jsonl", secrets=["cfg-key-1", "ab"])
+    with log.call("b", "op", "p", "m") as rec:
+        rec["tokens"] = ["see cfg-key-1"]
+        rec["message"] = "ab cfg-key-1"
+    text = (tmp_path / "f.jsonl").read_text()
+    assert "cfg-key-1" not in text and "ab " not in text
+
+
+def test_overlapping_secrets_fully_masked():
+    assert scrub("abcdefghij", secrets=["abcdef", "abcdefghij"]) == "***"
+
+
+def test_env_key_and_password_suffixes(monkeypatch):
+    monkeypatch.setenv("DB_PASSWORD", "hunter2hunter2")
+    monkeypatch.setenv("SOME_KEY", "keyvalue123")
+    assert scrub("hunter2hunter2 keyvalue123") == "*** ***"
+    monkeypatch.setenv("SHORT_KEY", "abc")
+    assert scrub("abc") == "abc"
+
+
+def test_error_line_has_full_field_set(tmp_path):
+    log = FindingsLog(tmp_path / "f.jsonl")
+    with pytest.raises(ValueError):
+        with log.call("b", "op", "p", "m"):
+            raise ValueError("x")
+    (rec,) = lines(tmp_path / "f.jsonl")
+    assert set(rec) == FIELDS and rec["message"] == "x"
+
+
+def test_openminion_version_matches_installed(tmp_path):
+    from importlib import metadata
+    try:
+        expected = metadata.version("openminion")
+    except metadata.PackageNotFoundError:
+        expected = None
+    log = FindingsLog(tmp_path / "f.jsonl")
+    with log.call("b", "op", "p", "m"):
+        pass
+    assert lines(tmp_path / "f.jsonl")[0]["openminion_version"] == expected
