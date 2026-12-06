@@ -36,7 +36,11 @@ def extract_review_text(reply: str, agent_name: str = "openminion") -> str:
     return rest
 
 
-def record_reply(writer: BundleWriter, worker: str, attempt: int, reply: str, review_text: str) -> str:
-    writer.add_json(f"replies/{worker}.attempt{attempt}.json",
-                    {"raw": reply, "extracted": review_text.strip() != reply.strip()}, kind="worker_reply")
+def record_reply(writer: BundleWriter, worker: str, attempt: int, reply: str, review_text: str,
+                 error: str | None = None) -> str:
+    """Record the raw reply (plus the worker's error, when there is one), then seal the review text."""
+    record: dict = {"raw": reply, "extracted": review_text.strip() != reply.strip()}
+    if error is not None:
+        record["error"] = error
+    writer.add_json(f"replies/{worker}.attempt{attempt}.json", record, kind="worker_reply")
     return writer.seal_review(worker, attempt, review_text)
