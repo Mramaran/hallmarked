@@ -82,3 +82,25 @@ def snap(make_repo):
 @pytest.fixture
 def rubric():
     return load_rubric(RUBRIC_DIR)
+
+
+@pytest.fixture
+def closed_bundle(tmp_path, snap, rubric):
+    import json as _json
+
+    from hallmarked.bundle import BundleWriter
+    from hallmarked.checks import check_review
+    from hallmarked.models import parse_review
+    from hallmarked.signing import generate_keypair
+
+    private_raw, public_raw = generate_keypair()
+    raw = _json.dumps({"summary": "s", "no_issues_found": False, "findings": [finding().model_dump(mode="json")]})
+    job = {"id": "j", "checks_version": "1", "rubric": rubric.model_dump()}
+    root = tmp_path / "bundle"
+    w = BundleWriter(root, job)
+    w.add_snapshot(snap)
+    w.seal_review("w1", 1, raw)
+    review, _ = parse_review(raw)
+    w.add_check("w1", 1, check_review(raw, snap, rubric), review, snap)
+    w.close(private_raw)
+    return root, public_raw, private_raw
