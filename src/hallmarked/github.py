@@ -27,7 +27,7 @@ def _git(args: list[str], cwd: Path | None = None) -> str:
     if cwd is not None:
         argv += ["-C", str(cwd), "-c", f"safe.directory={cwd.resolve().as_posix()}"]
     done = subprocess.run([*argv, *args], capture_output=True, check=False, env=_git_env(
-        GIT_TERMINAL_PROMPT="0"))
+        GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="", SSH_ASKPASS=""))
     if done.returncode != 0:
         err = done.stderr.decode("utf-8", errors="replace").strip()
         raise GitError(f"git {' '.join(args[:2])} failed ({done.returncode}): {err}")
@@ -43,16 +43,42 @@ def _default_branch_ref(remote_url: str) -> str:
     raise GitError(f"remote {remote_url!r} did not report a default branch")
 
 
-def fetch_pr(remote_url: str, number: int, cache_dir: Path) -> tuple[Path, str, str]:
-    """Clone (or reuse) `cache_dir`, fetch the PR head and the default branch, and return
-    (repo_dir, base_sha, head_sha) where base_sha is their merge-base."""
+def _checked_branch(name: str) -> str:
+    if not isinstance(name, str) or not name or name.startswith("-"):
+        raise ValueError(f"invalid base branch {name!r}")
+    try:
+        expanded = _git(["check-ref-format", "--branch", name]).strip()
+    except GitError as exc:
+        raise ValueError(f"invalid base branch {name!r}") from exc
+    if expanded != name:
+        raise ValueError(f"invalid base branch {name!r}")
+    return name
+
+
+def fetch_pr(remote_url: str, number: int, cache_dir: Path,
+             base_branch: str | None = None) -> tuple[Path, str, str]:
+    """Clone (or reuse) `cache_dir`, fetch the PR head and the base branch, and return
+    (repo_dir, base_sha, head_sha) where base_sha is their merge-base.
+
+    Without `base_branch` the remote's default branch is assumed to be the PR's base; for a
+    PR into another branch (release, stacked) pass that branch's name, or the reviewed diff
+    will include commits that are not part of the PR. A reused cache must have been cloned
+    from the same `remote_url`, otherwise GitError."""
     if not isinstance(number, int) or isinstance(number, bool) or number < 1:
         raise ValueError(f"pull request number must be a positive integer, got {number!r}")
     if not isinstance(remote_url, str) or not remote_url or remote_url.startswith("-"):
         raise ValueError("remote_url must be a non-empty URL not starting with '-'")
     repo = Path(cache_dir)
-    default_ref = _default_branch_ref(remote_url)
-    if not (repo / ".git").exists():
+    branch = _checked_branch(base_branch) if base_branch is not None else None
+    default_ref = f"refs/heads/{branch}" if branch else _default_branch_ref(remote_url)
+    dot_git = repo / ".git"
+    if dot_git.is_symlink() or (dot_git.exists() and not dot_git.is_dir()):
+        raise GitError(f"{dot_git} is not a plain directory")
+    if dot_git.exists():
+        origin = _git(["config", "--get", "remote.origin.url"], cwd=repo).strip()
+        if origin != remote_url:
+            raise GitError(f"cache {repo} has origin {origin!r}, not {remote_url!r}")
+    else:
         repo.parent.mkdir(parents=True, exist_ok=True)
         _git(["clone", "--filter=blob:none", "--no-checkout", "--", remote_url, str(repo)])
     pr_ref, base_ref = f"refs/hallmarked/pr-{number}", "refs/hallmarked/base"

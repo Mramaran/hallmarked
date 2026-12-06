@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from hallmarked.github import fetch_pr, parse_target
-from hallmarked.snapshot import GitSnapshot
+from hallmarked.snapshot import GitError, GitSnapshot
 
 _ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
         "GIT_CONFIG_NOSYSTEM": "1"}
@@ -66,7 +66,7 @@ def test_second_call_reuses_cache_and_sees_new_head(remote, tmp_path):
 
 def test_missing_pr_raises(remote, tmp_path):
     bare = remote[0]
-    with pytest.raises(Exception):
+    with pytest.raises(GitError):
         fetch_pr(f"file://{bare}", 99, tmp_path / "cache")
 
 
@@ -87,7 +87,53 @@ def test_parse_target():
 
 
 @pytest.mark.parametrize("bad", ["a#1", "a/b#x", "a/b#0", "a/b#-1", "a/b#1\n", "a/b", "a/b/c#1",
-                                 "-a/b#1x", "a b/c#1", "", "a/b#01x", "https://github.com/a/b#1"])
+                                 "-a/b#1x", "./b#1", "a/..#1", "../b#1", "a b/c#1", "", "a/b#01x", "https://github.com/a/b#1"])
 def test_parse_target_rejects(bad):
     with pytest.raises(ValueError):
         parse_target(bad)
+
+
+def test_cache_with_other_origin_refused(remote, tmp_path):
+    bare, _, _, work = remote
+    other = tmp_path / "other.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "trunk", str(other))
+    git(work, "push", "-q", str(other), "trunk")
+    git(work, "push", "-q", str(other), "HEAD:refs/pull/7/head")
+    cache = tmp_path / "cache"
+    fetch_pr(f"file://{bare}", 7, cache)
+    with pytest.raises(GitError, match="origin"):
+        fetch_pr(f"file://{other}", 7, cache)
+
+
+def test_cache_git_not_a_directory_refused(remote, tmp_path):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / ".git").write_text("gitdir: /elsewhere\n")
+    with pytest.raises(GitError):
+        fetch_pr(f"file://{remote[0]}", 7, cache)
+
+
+def test_base_branch_selects_real_base(remote, tmp_path):
+    bare, _, _, work = remote
+    git(work, "checkout", "-q", "-b", "release", "trunk~1")
+    (work / "rel.py").write_text("R = 1\n")
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "release work")
+    rel = git(work, "rev-parse", "HEAD")
+    git(work, "checkout", "-q", "-b", "pr8")
+    (work / "pr.py").write_text("P = 1\n")
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "pr work")
+    head = git(work, "rev-parse", "HEAD")
+    git(work, "push", "-q", str(bare), "release")
+    git(work, "push", "-q", str(bare), f"{head}:refs/pull/8/head")
+    _, b, h = fetch_pr(f"file://{bare}", 8, tmp_path / "c1", base_branch="release")
+    assert (b, h) == (rel, head)
+    _, b2, _ = fetch_pr(f"file://{bare}", 8, tmp_path / "c2")
+    assert b2 != rel  # default branch assumed without base_branch
+
+
+@pytest.mark.parametrize("bad", ["-x", "a..b", "a b", "", "x.lock", "a~1", "@{-1}"])
+def test_bad_base_branch(remote, tmp_path, bad):
+    with pytest.raises(ValueError):
+        fetch_pr(f"file://{remote[0]}", 7, tmp_path / "c", base_branch=bad)
