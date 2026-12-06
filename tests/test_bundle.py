@@ -274,3 +274,15 @@ def test_add_json_rejects_unnormalised_or_owned_paths(tmp_path, snap, rel):
     w = BundleWriter(tmp_path / "b", JOB); w.add_snapshot(snap)
     with pytest.raises(ValueError):
         w.add_json(rel, {}, "thing")
+
+
+def test_nonunique_quote_bundle_verifies(tmp_path, make_repo, rubric):
+    from conftest import build_bundle, review_with
+    from hallmarked.verify import verify_bundle
+    repo, base, head = make_repo({"d.py": "def first():\n    pass\n"},
+                                 {"d.py": "def first():\n    x = 1\n    return None\n\n\ndef second():\n    y = 2\n    return None\n"})
+    snap = GitSnapshot(repo, base, head)
+    raw = review_with(file="d.py", quote="return None", symbols=[], line_start=1, line_end=1)
+    assert check_review(raw, snap, rubric).findings[0].status.value == "unsupported"
+    root, pub, _ = build_bundle(tmp_path / "nb", snap, rubric, review_json=raw)
+    assert verify_bundle(root, pub).ok is True

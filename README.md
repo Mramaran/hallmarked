@@ -87,7 +87,7 @@ bundle: /tmp/hallmarked-walkthrough/evidence/job1
 root hash: <64 hex digits>
 ```
 
-The exit code is 0 when the review is mechanically acceptable and 1 otherwise. Each finding gets one of four statuses: `upheld`, `misplaced` (the quote exists but at other lines, which are printed), `unsupported` and `fabricated` (the quote or file is not in the snapshot). Non-upheld findings print the failing check and why.
+The exit code is 0 when the review is mechanically acceptable and 1 otherwise. Each finding gets one of four statuses: `upheld`, `misplaced` (the quote exists exactly once in the file, at other lines, which are printed), `unsupported` and `fabricated` (the quote or file is not in the snapshot). Non-upheld findings print the failing check and why.
 
 5. Verify the bundle offline, pinning the public key:
 

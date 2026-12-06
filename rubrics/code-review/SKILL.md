@@ -44,6 +44,8 @@ Fields:
 1. Quote code exactly as it appears in the file at the head commit. Do not paraphrase,
    shorten with ellipses, or fix typos. Whitespace differences do not matter.
 2. Give the line numbers of the quoted code, counted from 1 in the file at the head commit.
+   The stated lines must be exact: a quote that is not at its stated lines is only accepted if it
+   appears exactly once in the file.
 3. List in `symbols` only names that exist in this repository. For a dotted name such as
    `Class.method`, every part must exist. Leave the list empty rather than guess.
 4. Set `outside_diff` to true when the quoted code is not part of the change.

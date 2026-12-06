@@ -129,3 +129,44 @@ def test_locate_quote_matches_original_algorithm_property():
             quote = "".join(rng.choice(words) for _ in range(rng.randint(0, 3)))
         mw = rng.randint(1, 5)
         assert locate_quote(lines, quote, mw) == _plan_locate(lines, quote, mw), (lines, quote, mw)
+
+
+DUP_HEAD = {"d.py": "def first():\n    x = 1\n    return None\n\n\ndef second():\n    y = 2\n    return None\n"}
+
+
+def _dup_snap(make_repo):
+    from hallmarked.snapshot import GitSnapshot
+    return GitSnapshot(*make_repo({"d.py": "def first():\n    pass\n"}, DUP_HEAD))
+
+
+def _dup(snap, **ov):
+    base = dict(file="d.py", quote="return None", symbols=[], line_start=1, line_end=1)
+    base.update(ov)
+    return check_finding(finding(**base), 0, snap, CheckConfig())
+
+
+def test_nonunique_quote_at_wrong_lines_is_unsupported(make_repo):
+    r = _dup(_dup_snap(make_repo))
+    assert r.status is FindingStatus.unsupported
+    assert r.corrected_line_start is None and r.corrected_line_end is None
+    last = r.outcomes[-1]
+    assert (last.name, last.passed) == ("quote_matches", False)
+    assert last.detail == "quote not at stated lines and occurs 2 times in the file; cannot relocate"
+
+
+def test_nonunique_quote_at_stated_lines_is_upheld(make_repo):
+    snap = _dup_snap(make_repo)
+    assert _dup(snap, line_start=3, line_end=3).status is FindingStatus.upheld
+    assert _dup(snap, line_start=8, line_end=8).status is FindingStatus.upheld
+
+
+def test_unique_quote_at_shifted_lines_still_misplaced(make_repo):
+    r = _dup(_dup_snap(make_repo), quote="def second():")
+    assert r.status is FindingStatus.misplaced and (r.corrected_line_start, r.corrected_line_end) == (6, 6)
+
+
+def test_count_quote_occurrences_counts_overlaps():
+    from hallmarked.checks import count_quote_occurrences
+    assert count_quote_occurrences(["aaaa"], "aaa") == 2
+    assert count_quote_occurrences(["x"], "  ") == 0
+    assert count_quote_occurrences(["foo", "bar"], "foo bar") == 1

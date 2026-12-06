@@ -29,6 +29,19 @@ def locate_quote(lines: list[str], quote: str, max_window: int) -> tuple[int, in
     return None
 
 
+def count_quote_occurrences(lines: list[str], quote: str) -> int:
+    """Overlapping occurrences of the normalized quote in the normalized whole file."""
+    q = normalize(quote)
+    if not q:
+        return 0
+    text = normalize(" ".join(lines))
+    count, pos = 0, text.find(q)
+    while pos != -1:
+        count += 1
+        pos = text.find(q, pos + 1)
+    return count
+
+
 def _symbol_failure(symbols: list[str], known: frozenset[str]) -> tuple[FindingStatus, str] | None:
     for sym in symbols:
         name = sym.strip()
@@ -81,6 +94,12 @@ def check_finding(f: Finding, index: int, src: SnapshotSource, cfg: CheckConfig)
     if q in normalize(" ".join(lines[start - 1:end])):
         step("quote_matches", True, f"quote found at lines {start}-{end}")
     else:
+        occurrences = count_quote_occurrences(lines, f.quote)
+        if occurrences >= 2:
+            step("quote_matches", False,
+                 f"quote not at stated lines and occurs {occurrences} times in the file; cannot relocate",
+                 FindingStatus.unsupported)
+            return result
         found = locate_quote(lines, f.quote, cfg.max_quote_window)
         if found is None:
             step("quote_matches", False, "quote not found in the file", FindingStatus.fabricated)
