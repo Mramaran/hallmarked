@@ -4,6 +4,45 @@ Statuses: `confirmed` / `changed` / `not found` for facts; `worked` / `worked wi
 `failed` / `not supported` / `not run: <reason>` for runs. File references are to
 `openminion` tag `v0.1.25` (commit `19ec40cd`) unless stated.
 
+## Summary for plan 2
+
+All runs used OpenMinion 0.1.25 on Linux. No live model ran: no provider keys were set, and the
+local Ollama model fails inside OpenMinion (S2). Every "worked" below is **echo only** unless it
+says otherwise.
+
+| Block | Role in Hallmarked (spec section 10) | Outcome | Evidence |
+|---|---|---|---|
+| Execution | every worker and judge turn is `Agent.run` | worked (echo); fresh home needs `openminion config init` first | S3 |
+| Models | multi-provider roster incl. Portal `oss-20b` | not run: no keys; Ollama failed (thinking-model check, system-message order #483) | S2 |
+| Structured output | `output_type=Review` | worked via first-object recovery; fails if another JSON object comes first; `list[...]` returns characters silently | S3, S7 |
+| Separate-process workers | one process + `OPENMINION_HOME` per worker | worked (echo): no collisions, concurrent | S4 |
+| Skills | rubric `SKILL.md` used by workers | worked (echo) after `skill ingest` + `skill admit` with verification flags, only when the message names the skill | S5 |
+| Memory | lessons from failed checks | failed: pinned block stored but never reaches the turn | S5 |
+| Tasks | scheduled canary | create worked; runs need the daemon (not started) | S5 |
+| MCP | publish Hallmarked tools; second agent as client | publishing a custom `@tool` not supported; built-in tools publish and the OpenMinion client calls them | S6 |
+| Delegation (`Handoff`) | probe | `ok: True` hard-coded; known as #774 | S7 |
+| Diagnostics | `doctor` preflight in every bundle | worked: `doctor --json` gives clean JSON on stdout | S1, S2 |
+
+**Spec facts that changed or were added:** `Agent` has two more parameters
+(`subagent_context`, `delegated_memory_request`); `examples/sdk/` has four more examples;
+`OPENMINION_HOME` is a home folder (config at `$OPENMINION_HOME/.openminion/agents.json`); the SDK
+does not default a missing config; `list[...]` output types are coerced with `list(text)`; Gemma
+is not in the SDK.
+
+**Decisions plan 2 needs:**
+1. Worker model: one process per worker, own `OPENMINION_HOME`, `config init` at start (S4).
+2. Rubric skill: ingest and admit into each worker home, and name it in the worker message; keep
+   the rubric text in `instructions` as well until a live run shows the skill changes output (S5).
+3. Memory: use the fallback (lessons in the prompt) (S5).
+4. Offline SDK tests: possible with `echo`, but the test review must be the only JSON object and
+   under 12,000 characters (S3).
+5. Output parsing: keep Hallmarked's own strict `parse_review` on `result.text` as the source of
+   truth; treat `result.output` as a convenience (S3, S7).
+6. MCP: Hallmarked's tools need a small standalone MCP server; OpenMinion stays the client (S6).
+7. Portal: concurrency 1, as planned; untested here.
+8. Blocking input: at least one working live provider (keys, or an Ollama model whose template
+   accepts OpenMinion's message order) before any "works" claim leaves "echo only".
+
 ## S1. Install and version facts
 
 | Fact | Status | Evidence |
