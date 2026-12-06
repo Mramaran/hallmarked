@@ -1,0 +1,95 @@
+import pytest
+
+from hallmarked.snapshot import GitSnapshot, is_safe_path, parse_changed, patch_paths
+
+BASE = {"a.py": "def f():\n    return 1\n", "keep.py": "KEEP = 1\n"}
+HEAD = {"a.py": "def f():\n    value = compute_total()\n    return value\n",
+        "crlf.txt": b"first line\r\nsecond line\r\n", "blob.bin": b"\xff\xfe\x00\x01"}
+
+
+def test_shas_and_tree(make_repo):
+    repo, base, head = make_repo(BASE, HEAD)
+    snap = GitSnapshot(repo, base, head)
+    assert snap.base_sha == base and snap.head_sha == head
+    assert snap.repo_dir == repo
+    assert snap.tree() == frozenset({"a.py", "keep.py", "crlf.txt", "blob.bin"})
+
+
+def test_read_lines(make_repo):
+    snap = GitSnapshot(*make_repo(BASE, HEAD))
+    assert snap.read_lines("a.py")[1] == "    value = compute_total()"
+    assert snap.read_lines("crlf.txt") == ["first line", "second line"]
+    assert snap.read_lines("blob.bin") is not None          # no crash on non-UTF-8
+    assert snap.read_lines("missing.py") is None
+    assert snap.read_lines("../outside") is None
+    assert snap.read_lines("/etc/passwd") is None
+
+
+def test_changed_ranges(make_repo):
+    snap = GitSnapshot(*make_repo(BASE, HEAD))
+    assert snap.changed()["a.py"] == [(1, 3)]
+    assert "keep.py" not in snap.changed()
+
+
+def test_identifiers(make_repo):
+    ids = GitSnapshot(*make_repo(BASE, HEAD)).identifiers()
+    assert {"compute_total", "KEEP", "value"} <= ids and "not_there" not in ids
+
+
+def test_patch_applies(make_repo):
+    snap = GitSnapshot(*make_repo(BASE, HEAD))
+    good = ("--- a/keep.py\n+++ b/keep.py\n@@ -1 +1 @@\n-KEEP = 1\n+KEEP = 2\n")
+    bad = good.replace("-KEEP = 1", "-KEEP = 9")
+    assert snap.patch_applies(good) is True and snap.patch_applies(bad) is False
+    assert patch_paths(good) == ["keep.py"]
+
+
+def test_patch_applies_never_raises_on_garbage(make_repo):
+    snap = GitSnapshot(*make_repo(BASE, HEAD))
+    assert snap.patch_applies("") is False
+    assert snap.patch_applies("not a patch at all\x00\xff") is False
+    assert snap.patch_applies("--- a/../x\n+++ b/../x\n@@ -1 +1 @@\n-a\n+b\n") is False
+
+
+@pytest.mark.parametrize("p", ["", "/abs", "a/../b", "..", "a\\b", "a\x00b"])
+def test_unsafe_paths(p):
+    assert is_safe_path(p) is False
+
+
+def test_safe_paths():
+    assert is_safe_path("a.py") and is_safe_path("src/pkg/m.py") and is_safe_path("..foo/x")
+
+
+def test_parse_changed_variants():
+    diff = (
+        "diff --git a/n.py b/n.py\nnew file mode 100644\n--- /dev/null\n+++ b/n.py\n"
+        "@@ -0,0 +1,2 @@\n+x\n+y\n"
+        "diff --git a/gone.py b/gone.py\ndeleted file mode 100644\n--- a/gone.py\n+++ /dev/null\n"
+        "@@ -1,2 +0,0 @@\n-x\n-y\n"
+        "diff --git a/o.py b/o.py\n--- a/o.py\n+++ b/o.py\n"
+        "@@ -1 +1 @@\n-a\n+b\n"
+        "@@ -10,3 +10,0 @@\n-p\n-q\n-r\n"
+        "@@ -20,0 +21,4 @@ def ctx():\n+1\n+2\n+3\n+4\n"
+        "diff --git a/bin.dat b/bin.dat\nindex 1..2 100644\nBinary files a/bin.dat and b/bin.dat differ\n"
+        "diff --git a/old.py b/new name.py\nsimilarity index 90%\nrename from old.py\nrename to new name.py\n"
+        "--- a/old.py\n+++ b/new name.py\t\n@@ -5,2 +5,2 @@\n-q\n--- looks like header\n+r\n+++ also content\n"
+    )
+    got = parse_changed(diff)
+    assert got["n.py"] == [(1, 2)]
+    assert "gone.py" not in got and "bin.dat" not in got
+    assert got["o.py"] == [(1, 1), (21, 24)]
+    assert got["new name.py"] == [(5, 6)]
+
+
+def test_parse_changed_quoted_path():
+    diff = '--- a/"x"\n+++ "b/we\\tird.py"\n@@ -1 +1 @@\n-a\n+b\n'
+    assert parse_changed(diff) == {"we\tird.py": [(1, 1)]}
+
+
+def test_changed_real_rename_and_delete(make_repo):
+    base = {"old.py": "a\nb\nc\nd\ne\nf\n", "gone.py": "x\n"}
+    head = {"old.py": None, "new.py": "a\nb\nc\nd\ne\nF\n", "gone.py": None}
+    snap = GitSnapshot(*make_repo(base, head))
+    ch = snap.changed()
+    assert "gone.py" not in ch and "old.py" not in ch
+    assert ch["new.py"] == [(3, 6)]
