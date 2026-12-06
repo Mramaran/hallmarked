@@ -156,3 +156,27 @@ Consequence for plan 2/4: publishing `request_verified_review` and `verify_bundl
 `openminion mcp serve` is not possible without upstream changes; use the spec's fallback (a small
 standalone MCP server), and keep OpenMinion as the MCP client, which works. Always set
 `include_tools` explicitly when enabling `mcp_publish`.
+
+## S7. Bug candidates and issue drafts
+
+Duplicate searches: `gh issue list --repo openminion/openminion --state all --search "<q>"` for
+`output_type list`, `structured output first JSON object`, `_extract_json_object`, `output_type`,
+`handoff ok`, `ollama thinking`, `ollama empty response`, `connection check thinking`,
+`mcp_publish include_tools`, `System message must be at the beginning`, `list(text)`,
+`generic output_type`, `coerce output`, `num_predict`, `max_output_tokens 128`, `doctor ollama`,
+`mcp serve publishes`, `publish all tools`, `multiple system messages`, `Agent provider per agent`,
+`subagent deadline` (2026-12-06).
+
+| Candidate | Reproduced? | Duplicate? | Draft |
+|---|---|---|---|
+| 1. `Handoff` reports `ok: True` on failure; no approval/timeout/cancel passed | partly: `ok: True` is hard-coded and `run_state` is passed through; a target that raises propagates the exception (not `ok: True`); a target that refuses an over-long task returns `ok: True` with `run_state: completed`, because the runtime itself reports the refusal as completed. Approval drop not shown (needs a tool-calling model). `spikes/bug1_handoff_ok.py` | **yes: #774** ("Handoff cannot bound or approve the delegated target run") | none |
+| 2A. Recovery tries only the first JSON object | yes, with control (`spikes/bug2_structured_output.py` case A) | overlaps #567 (`openminion: ` prefix) and #803 (wrong error after recovery); neither asks to try later objects | none; propose as a comment on #803 if wanted |
+| 2B. `output_type=list[Model]` silently returns a list of characters | yes, with control (case B) | none found | `spikes/issues/output-type-list.md` |
+| 3. No public per-agent provider choice | still applies by reading: `Agent.__init__` has no provider parameter (`api/agent.py:69-84`) | none found | not drafted (no script) |
+| 4. `subagent()` deadline converted to a fixed duration once | still applies by reading: `_bounded_timeout_seconds(timeout_seconds, deadline_iso)` at creation (`api/handoff.py:294`) | none found | not drafted (no script) |
+| 5. Long prompts get a canned reply that then fails output validation | yes (S3 case 5: `This request is too long to start as a task: it has 13,201 characters`) | not searched separately | none |
+| New: Ollama connection check fails for thinking models | yes, root cause with curl (S2) | none found; related #898 | `spikes/issues/ollama-thinking-connection-check.md` |
+| New: Ollama turn HTTP 500 "System message must be at the beginning" | yes (S2) | **explained by #483** (memory and self-awareness system segments emitted after the user turn) | none; S2 output could be added to #483 as a second symptom |
+| New: empty `mcp_publish.include_tools` publishes all 181 tools | yes (S6) | none found | `spikes/issues/mcp-publish-empty-include.md` (flagged: may belong under SECURITY.md) |
+
+Nothing has been filed, commented or posted. Each draft needs the user's explicit yes.
