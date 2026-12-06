@@ -24,16 +24,28 @@ def normalise_model(model: str) -> str:
     return model.strip().lower().rsplit("/", 1)[-1]
 
 
+def normalise_provider(provider: str) -> str:
+    return provider.strip().lower()
+
+
 class WorkerSpec(BaseModel):
     id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
     provider: str = Field(min_length=1)
     model: str = Field(min_length=1)
 
-    @field_validator("provider", "model")
+    @field_validator("provider")
     @classmethod
-    def _not_blank(cls, v: str) -> str:
-        if not v.strip():
-            raise ValueError("must not be blank")
+    def _provider_form(cls, v: str) -> str:
+        v = normalise_provider(v)
+        if not v:
+            raise ValueError("provider must not be blank")
+        return v
+
+    @field_validator("model")
+    @classmethod
+    def _model_form(cls, v: str) -> str:
+        if not normalise_model(v):
+            raise ValueError("model must not be blank (or only a provider prefix)")
         return v
 
 
@@ -54,10 +66,10 @@ class Roster(BaseModel):
     def _positive(cls, v: dict[str, int]) -> dict[str, int]:
         if any(n < 1 for n in v.values()):
             raise ValueError("concurrency limits must be at least 1")
-        return v
+        return {normalise_provider(k): n for k, n in v.items()}
 
     def concurrency_for(self, provider: str) -> int:
-        return self.concurrency.get(provider, DEFAULT_CONCURRENCY)
+        return self.concurrency.get(normalise_provider(provider), DEFAULT_CONCURRENCY)
 
 
 class RosterVerdict(BaseModel):
@@ -75,6 +87,13 @@ def load_roster(path: Path) -> Roster:
 
 
 def check_roster(roster: Roster, allow_echo: bool) -> RosterVerdict:
+    """Apply the spec's roster rules (providers are already normalised by WorkerSpec).
+
+    Needs two different models on two different providers; the same model through two providers
+    counts once. `reduced` means more worker slots than distinct models. `echo` needs allow_echo,
+    marks the job offline and waives the two-provider rule, but echo workers are never mixed with
+    live providers (that would let a live worker ride on the waiver), with or without the flag.
+    """
     reasons: list[str] = []
     workers = roster.workers
     if not workers:
@@ -103,14 +122,14 @@ def _failed(reason: str, checks: list[dict] | None = None, summary: Any = None) 
             "failed_checks": checks or [], "reason": scrub(reason)[:_MSG_TAIL * 2]}
 
 
-def preflight(worker_home: Path) -> dict:
+def preflight(worker_home: Path, timeout_s: float = _PREFLIGHT_TIMEOUT_S) -> dict:
     """Run `openminion doctor --check-turn --json` for one worker home. Never raises."""
     env = {**os.environ, "OPENMINION_HOME": str(worker_home)}
     argv = [_cli(), "doctor", "--check-turn", "--json"]
     try:
-        done = subprocess.run(argv, env=env, capture_output=True, text=True,
-                              timeout=_PREFLIGHT_TIMEOUT_S, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        done = subprocess.run(argv, env=env, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout_s, stdin=subprocess.DEVNULL)
+    except Exception as exc:  # noqa: BLE001 - preflight must never raise
         return _failed(f"doctor failed to run: {type(exc).__name__}: {exc}")
     try:
         data = json.loads(done.stdout)

@@ -114,3 +114,75 @@ def test_preflight_missing_cli_does_not_raise(tmp_path, monkeypatch):
     monkeypatch.setattr("hallmarked.roster._cli", lambda: str(tmp_path / "nope"))
     out = preflight(tmp_path)
     assert out["ok"] is False and out["reason"]
+
+
+def test_preflight_non_utf8_output_does_not_raise(tmp_path, monkeypatch):
+    fake = tmp_path / "fakecli"
+    fake.write_bytes(b"#!/bin/sh\nprintf '\\377\\376 not json'\nexit 0\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr("hallmarked.roster._cli", lambda: str(fake))
+    out = preflight(tmp_path)
+    assert out["ok"] is False and out["reason"]
+
+
+def test_preflight_non_utf8_inside_valid_json_is_tolerated(tmp_path, monkeypatch):
+    fake = tmp_path / "fakecli"
+    fake.write_bytes(b"#!/bin/sh\nprintf '{\"summary\":{\"ok\":true},\"checks\":[{\"id\":\"x\",\"status\":\"fail\",\"message\":\"bad \\377\"}]}'\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr("hallmarked.roster._cli", lambda: str(fake))
+    out = preflight(tmp_path)
+    assert out["ok"] is False and out["failed_checks"][0]["name"] == "x"
+
+
+def test_preflight_unexpected_exception_returns_not_ok(tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+    monkeypatch.setattr("hallmarked.roster.subprocess.run", boom)
+    out = preflight(tmp_path)
+    assert out["ok"] is False and "boom" in out["reason"]
+
+
+def test_preflight_timeout_parameter(tmp_path, monkeypatch):
+    fake = tmp_path / "fakecli"
+    fake.write_text("#!/bin/sh\nsleep 5\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr("hallmarked.roster._cli", lambda: str(fake))
+    out = preflight(tmp_path, timeout_s=0.5)
+    assert out["ok"] is False and out["reason"]
+
+
+def test_provider_normalised_case_and_whitespace():
+    assert WorkerSpec(id="a", provider=" OpenAI ", model="m").provider == "openai"
+    v = check_roster(roster(("a", "OpenAI", "m1"), ("b", "openai ", "m2")), allow_echo=False)
+    assert not v.ok
+
+
+def test_two_distinct_providers_still_ok_after_normalisation():
+    assert check_roster(roster(("a", "OpenAI", "m1"), ("b", "Anthropic", "m2")), allow_echo=False).ok
+
+
+def test_echo_gate_is_case_insensitive():
+    r = roster(("a", "Echo", "e1"), ("b", " ECHO", "e2"))
+    assert not check_roster(r, allow_echo=False).ok
+    v = check_roster(r, allow_echo=True)
+    assert v.ok and v.offline
+
+
+def test_concurrency_lookup_normalised():
+    r = roster(("a", "Cortensor-Portal", "m1"), ("b", "openai", "m2"))
+    assert r.concurrency_for("Cortensor-Portal ") == 1
+    r2 = roster(("a", "openai", "m1"), ("b", "anthropic", "m2"), concurrency={"OpenAI": 3})
+    assert r2.concurrency_for("openai") == 3
+
+
+def test_model_normalising_to_empty_rejected():
+    for bad in ("openai/", "  ", "/"):
+        with pytest.raises(ValidationError):
+            WorkerSpec(id="a", provider="openai", model=bad)
+
+
+def test_echo_mixed_with_live_rejected_even_with_flag():
+    r = roster(("a", "echo", "e"), ("b", "openai", "m"))
+    for allow in (False, True):
+        v = check_roster(r, allow_echo=allow)
+        assert not v.ok and any("mixed" in x for x in v.reasons)
