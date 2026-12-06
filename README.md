@@ -204,9 +204,10 @@ The stated limit: whoever holds the signing key can rewrite a whole bundle, rebu
 
 ```bash
 uv sync
-uv run pytest -v
+uv run pytest -v                      # fast suite (about 40 s)
+HALLMARKED_SLOW=1 uv run pytest -v    # full suite, including tests that start real OpenMinion processes (about 12 min)
 ```
 
-Tests build real throwaway git repositories; there are no mocks of git, no network access and no model calls. CI runs the suite on Python 3.11 and 3.12.
+Tests build real throwaway git repositories; there are no mocks of git, no network access and no model calls. Tests marked `slow` start real worker and judge processes on the offline `echo` provider and are skipped unless `HALLMARKED_SLOW=1`. CI sets it and runs the full suite on Python 3.11 and 3.12.
 
 Licence: Apache-2.0.

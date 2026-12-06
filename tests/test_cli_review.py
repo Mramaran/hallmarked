@@ -35,6 +35,7 @@ def base_args(env, out, *extra):
             "--rubric", str(RUBRIC_DIR), "--out", str(out), "--key", str(keys / "hallmarked.key"), *extra]
 
 
+@pytest.mark.slow
 def test_offline_review_judged_and_verifies(tmp_path, env):
     # echo judges without verdict message files (the CLI flag for them comes with the judging CLI)
     # echo their message back, which is no verdict: every finding is disputed, exit 5
@@ -63,6 +64,7 @@ def test_offline_review_judged_and_verifies(tmp_path, env):
     assert done.returncode == 0, done.stdout + done.stderr
 
 
+@pytest.mark.slow
 def test_echo_without_flag_is_blocked_and_verifies(tmp_path, env):
     out = tmp_path / "job"
     res = runner.invoke(app, base_args(env, out))

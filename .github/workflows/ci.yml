@@ -17,3 +17,5 @@ jobs:
         run: uv python install ${{ matrix.python-version }}
       - run: uv sync --python ${{ matrix.python-version }}
       - run: uv run pytest -v
+        env:
+          HALLMARKED_SLOW: "1"

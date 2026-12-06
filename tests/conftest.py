@@ -144,3 +144,14 @@ def closed_bundle(tmp_path, snap, rubric):
 @pytest.fixture
 def two_worker_bundle(tmp_path, snap, rubric):
     return build_bundle(tmp_path / "bundle2", snap, rubric, workers=("w1", "w2"))
+
+
+def pytest_collection_modifyitems(config, items):
+    """Tests marked `slow` start real OpenMinion processes; they run only with HALLMARKED_SLOW=1.
+    CI always sets it, so every push runs the whole suite."""
+    if os.environ.get("HALLMARKED_SLOW") == "1":
+        return
+    skip = pytest.mark.skip(reason="slow process test; set HALLMARKED_SLOW=1 to run")
+    for item in items:
+        if "slow" in item.keywords:
+            item.add_marker(skip)
