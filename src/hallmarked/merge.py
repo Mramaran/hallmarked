@@ -43,14 +43,17 @@ def _same_issue(a: MergedInput, b: MergedInput) -> bool:
     qa, qb = normalize(a.finding.quote), normalize(b.finding.quote)
     if not qa or not qb:
         return False
-    if qa in qb or qb in qa:
+    shorter = qa if len(qa) <= len(qb) else qb
+    if (qa in qb or qb in qa) and len(shorter.split()) >= 2 and len(shorter) >= 12:
         return True
     ta, tb = set(qa.split()), set(qb.split())
     return len(ta & tb) / min(len(ta), len(tb)) >= TOKEN_OVERLAP
 
 
 def merge_findings(items: Sequence[MergedInput]) -> list[MergedFinding]:
-    """Items must already be in roster order; groups and their first claim follow that order."""
+    """Items must already be in roster order; groups and their first claim follow that order.
+    Merging is transitive within a file: if A~B and B~C then A, B and C form one group
+    (union-find). The merged range is the union of the group's corrected ranges."""
     kept = [i for i in items if i.outcome in UPHELD]
     parent = list(range(len(kept)))
 
@@ -75,8 +78,8 @@ def merge_findings(items: Sequence[MergedInput]) -> list[MergedFinding]:
         first = g[0]
         top = max(g, key=lambda x: _SEVERITY_RANK[str(x.finding.severity)])
         out.append(MergedFinding(
-            file=first.finding.file, line_start=first.corrected_range[0],
-            line_end=first.corrected_range[1], quote=first.finding.quote,
+            file=first.finding.file, line_start=min(x.corrected_range[0] for x in g),
+            line_end=max(x.corrected_range[1] for x in g), quote=first.finding.quote,
             claim=first.finding.claim, severity=str(top.finding.severity),
             severity_reason=top.finding.severity_reason,
             found_by=sorted({x.worker for x in g})))
@@ -84,7 +87,7 @@ def merge_findings(items: Sequence[MergedInput]) -> list[MergedFinding]:
 
 
 def review_accepted(review: Review, outcomes: Sequence[str | None],
-                    other_reviews_have_upheld: bool, *, fabricated: int = 0) -> bool:
+                    other_reviews_have_upheld: bool, *, fabricated: int) -> bool:
     if fabricated:
         return False
     if review.no_issues_found:
@@ -106,6 +109,8 @@ def job_status(*, blocked: bool, budget_exceeded: bool, any_disputed: bool,
 
 
 def render_final_review(merged: Sequence[MergedFinding], job_meta: dict) -> tuple[dict, str]:
+    """Pure and deterministic; JSON holds only dict/list/str/int/bool/None. Writers must
+    serialise with sort_keys."""
     data = {
         "job": dict(job_meta),
         "findings": [{"file": m.file, "line_start": m.line_start, "line_end": m.line_end,

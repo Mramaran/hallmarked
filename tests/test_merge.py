@@ -58,12 +58,35 @@ def test_human_upheld_included():
 
 def test_review_accepted():
     ok = Review(summary="s", no_issues_found=False, findings=[f()])
-    assert review_accepted(ok, ["upheld_by_judges"], False)
-    assert not review_accepted(ok, ["rejected_by_judges"], False)
+    assert review_accepted(ok, ["upheld_by_judges"], False, fabricated=0)
+    assert not review_accepted(ok, ["rejected_by_judges"], False, fabricated=0)
     assert not review_accepted(ok, ["upheld_by_judges"], False, fabricated=1)
     clean = Review(summary="s", no_issues_found=True)
-    assert review_accepted(clean, [], False)
-    assert not review_accepted(clean, [], True)
+    assert review_accepted(clean, [], False, fabricated=0)
+    assert not review_accepted(clean, [], True, fabricated=0)
+    assert not review_accepted(clean, [], False, fabricated=1)
+
+
+def test_fabricated_is_required():
+    import pytest
+    ok = Review(summary="s", no_issues_found=False, findings=[f()])
+    with pytest.raises(TypeError):
+        review_accepted(ok, ["upheld_by_judges"], False)  # type: ignore[call-arg]
+
+
+def test_short_containment_does_not_merge():
+    a = item("w1", f(quote="return"))
+    b = item("w2", f(quote="returned value = compute()"))
+    assert len(merge_findings([a, b])) == 2
+
+
+def test_chain_merges_with_union_range():
+    a = item("w1", f(quote="a b c d e"), (1, 5))
+    b = item("w2", f(quote="a b c x y"), (5, 9))
+    c = item("w3", f(quote="a b c x y q"), (9, 12))
+    out = merge_findings([a, b, c])
+    assert len(out) == 1
+    assert (out[0].line_start, out[0].line_end) == (1, 12)
 
 
 def test_job_status_precedence():
