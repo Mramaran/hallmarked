@@ -9,6 +9,7 @@ dependencies = [
     "PyYAML",
     "cryptography",
     "typer",
+    "openminion==0.1.25",
 ]
 
 [project.scripts]
