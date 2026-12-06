@@ -1,26 +1,33 @@
-# mcp_publish with an empty include_tools publishes every runtime tool (exec.run, file.write, git.commit)
+# `mcp_publish` with an empty `include_tools` publishes every runtime tool
 
 **Environment:** openminion 0.1.25 (PyPI), Python 3.12, Linux.
 
-> Possibly security-relevant: consider whether this belongs under SECURITY.md instead of a public issue.
-
 ## Summary
 
-`MCPPublishConfig` defaults to `enabled: false` with `include_tools: []`. Setting only
-`runtime.mcp_publish.enabled: true` makes `openminion mcp serve` publish all 181 runtime tools,
-including `openminion.tool.exec.run`, `file.write`, `file.trash`, `git.commit` and `git.checkout`
-(`tools/mcp/server/published.py:342-372`: an empty include list allows everything). A user who
-enables publishing to expose one tool exposes shell execution and file writes to any MCP client
-that can start the server.
+`MCPPublishConfig` defaults to `enabled: false` and `include_tools: []`. Setting only
+`runtime.mcp_publish.enabled: true` makes `openminion mcp serve` list all 181 runtime tools,
+because an empty include list means "all" (`tools/mcp/server/published.py:427-430`). A user who
+enables publishing to share one tool gets the whole registry instead.
+
+Calls keep the normal registry and policy path (`published.py:447-497`), so the most dangerous
+tools stay gated. Measured over stdio `tools/call`:
+
+| Tool | Result |
+|---|---|
+| `openminion.tool.exec.run` | `Denied by policy: operation requires explicit confirmation` (nothing ran) |
+| `openminion.tool.file.write` | `Denied by policy: operation requires explicit confirmation` (nothing written) |
+| `openminion.tool.file.mkdir` | executed (directory created) |
+
+So the effect is a larger published surface than the user asked for, with some local-mutation
+tools callable without confirmation, not a policy bypass.
 
 ## Reproduce
 
-Set `"runtime": {"mcp_publish": {"enabled": true}}` in `agents.json`, then send `initialize` and
-`tools/list` to `openminion mcp serve` over stdio. Observed: 181 tools, including the ones above.
-With `"include_tools": ["time.*"]` only the 9 `time.*` tools are published (control).
+Set `"runtime": {"mcp_publish": {"enabled": true}}` in `agents.json`, then send `initialize`,
+`tools/list` and `tools/call` to `openminion mcp serve` over stdio. With
+`"include_tools": ["time.*"]` only the 9 `time.*` tools are listed (control).
 
-## Fix idea
+## Suggestion
 
 Treat an empty `include_tools` as "publish nothing" (or require it when `enabled` is true), and
-never publish tools whose posture is `dangerous` or above `READ_ONLY` unless listed explicitly.
-`openminion doctor` could warn when publishing is enabled without an include list.
+have `openminion doctor` warn when publishing is enabled without an include list.

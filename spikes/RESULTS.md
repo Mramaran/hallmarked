@@ -17,9 +17,9 @@ says otherwise.
 | Structured output | `output_type=Review` | worked via first-object recovery; fails if another JSON object comes first; `list[...]` returns characters silently | S3, S7 |
 | Separate-process workers | one process + `OPENMINION_HOME` per worker | worked (echo): no collisions, concurrent | S4 |
 | Skills | rubric `SKILL.md` used by workers | worked (echo) after `skill ingest` + `skill admit` with verification flags, only when the message names the skill | S5 |
-| Memory | lessons from failed checks | failed: pinned block stored but never reaches the turn | S5 |
+| Memory | lessons from failed checks | not made to work with default config: pinned block stored but never reaches the turn (`memory_dynamic_retrieval_enabled=false` untried) | S5 |
 | Tasks | scheduled canary | create worked; runs need the daemon (not started) | S5 |
-| MCP | publish Hallmarked tools; second agent as client | publishing a custom `@tool` not supported; built-in tools publish and the OpenMinion client calls them | S6 |
+| MCP | publish Hallmarked tools; second agent as client | custom `@tool` publishing not achieved (entry-point registrar path untested); built-in tools publish and the OpenMinion client calls them; policy still gates calls | S6 |
 | Delegation (`Handoff`) | probe | `ok: True` hard-coded; known as #774 | S7 |
 | Diagnostics | `doctor` preflight in every bundle | worked: `doctor --json` gives clean JSON on stdout | S1, S2 |
 
@@ -33,12 +33,14 @@ is not in the SDK.
 1. Worker model: one process per worker, own `OPENMINION_HOME`, `config init` at start (S4).
 2. Rubric skill: ingest and admit into each worker home, and name it in the worker message; keep
    the rubric text in `instructions` as well until a live run shows the skill changes output (S5).
-3. Memory: use the fallback (lessons in the prompt) (S5).
+3. Memory: use the fallback (lessons in the prompt); memory was not made to work, not shown broken (S5).
 4. Offline SDK tests: possible with `echo`, but the test review must be the only JSON object and
-   under 12,000 characters (S3).
+   under 12,000 characters (S3). This rests on prose-wrap recovery, promised only for 0.1.x
+   (`API_COMPATIBILITY.md:85-87`): pin the OpenMinion version.
 5. Output parsing: keep Hallmarked's own strict `parse_review` on `result.text` as the source of
    truth; treat `result.output` as a convenience (S3, S7).
-6. MCP: Hallmarked's tools need a small standalone MCP server; OpenMinion stays the client (S6).
+6. MCP: try the entry-point tool registrar first; fall back to a small standalone MCP server;
+   OpenMinion stays the client (S6).
 7. Portal: concurrency 1, as planned; untested here.
 8. Blocking input: at least one working live provider (keys, or an Ollama model whose template
    accepts OpenMinion's message order) before any "works" claim leaves "echo only".
@@ -58,7 +60,7 @@ is not in the SDK.
 | GitHub tools `github.fetch_pr`, `fetch_diff`, `post_pr_review` | confirmed (also list_prs, fetch_checks, fetch_comments, merge_pr, commit_files, create_release, workflows) | `tools/github/plugin.py:56`, `:194` |
 | `examples/sdk/` contents | changed: also `application_runtime.py`, `error_handling.py`, `provider_switching.py`, `tool_agent.py` | `ls examples/sdk` |
 | `output_type` validated after the fact, first `{...}` only, no schema sent | confirmed by reading: `model_validate_json(text)`, then `_extract_json_object` returns the first decodable JSON object only; no `model_json_schema` use in `api/` | `api/agent.py:253-284`, `:443-456` |
-| Non-pydantic `output_type` | new: coerced with `output_type(text)`; for `list[X]` this would be `list(text)` | `api/agent.py:278`; run in S3 |
+| Non-pydantic `output_type` | new: coerced with `output_type(text)`; for `list[X]` this would be `list(text)` | `api/agent.py:280`; run in S3 |
 | `OPENMINION_HOME` | confirmed; it acts as the home folder: config lands in `$OPENMINION_HOME/.openminion/agents.json` | `base/constants.py:3`; `openminion config init` output |
 | `run_stream` events `tool_started`, `tool_completed`, `status`; `budget_event` | `budget_event` emitted from brain loop, not `api/` | `modules/brain/loop/tools/engine.py`; run in S3 |
 | `subagent(parent, ...)` | confirmed; `timeout_seconds`, `deadline_iso`, memory grant params | `api/handoff.py:250-262` |
@@ -68,7 +70,7 @@ is not in the SDK.
 | `openminion mcp serve`, daemon `POST /v1/turn` | present | `cli/commands/mcp_parser.py`, `api/server/streaming.py` |
 | Tasks `NotImplementedError` paths | present | `modules/task/runtime/lifecycle_schedule.py`, `modules/task/cron_payloads.py`, `modules/task/runtime/lifecycle_models.py`; detail in S5 |
 | Gemma anywhere in the SDK | not found | `grep -ri gemma src/openminion` |
-| Turns above 12,000 chars return a clarifying question | not yet checked | S3 case 5 |
+| Turns above 12,000 chars return a clarifying question | changed: a canned refusal (`This request is too long to start as a task ...`) returned as a completed run, not a clarifying question; known as #804 | S3 case 5 |
 | Shared-runtime `@tool` turns serialised by a registry lock | not yet checked | S4 |
 | `doctor --json` output | stdout is clean JSON; INFO logs go to stderr | `openminion doctor --json 2>err >out` |
 
@@ -106,7 +108,7 @@ Run: `uv run --no-project --with openminion==0.1.25 --with-editable ./ python sp
 | 3 a small JSON object before the review | failed: `AgentOutputValidationError` (validated `{"note": "draft"}`, missing fields) | Bug candidate 2 reproduced: `_extract_json_object` returns the first decodable object only (`api/agent.py:443-456`), so a valid later object is never tried. |
 | 4 top-level list, `output_type=Review` | failed as expected: the first finding object is recovered and fails `Review` | No way to return a list through a pydantic model. |
 | 5 13,201 characters then a valid review | failed: reply is `This request is too long to start as a task: it has 13,201 character…`, then `AgentOutputValidationError` | Confirms the reported fact: turns above `TASK_CONTEXT_MAX_CHARS` (12,000) get a canned refusal that then fails output validation. |
-| 6 top-level list, `output_type=list[Finding]` | **silent wrong result**: returned a `list` of 157 single characters (`['o', 'p', 'e', ...]`), no exception | New bug: non-pydantic `output_type` is coerced with `output_type(text)` (`api/agent.py:278`); `list[Finding]("...")` is `list(str)`. Worse than candidate 2: the caller gets a wrong value instead of an error. |
+| 6 top-level list, `output_type=list[Finding]` | **silent wrong result**: returned a `list` of 157 single characters (`['o', 'p', 'e', ...]`), no exception | New bug: non-pydantic `output_type` is coerced with `output_type(text)` (`api/agent.py:280`); `list[Finding]("...")` is `list(str)`. Worse than candidate 2: the caller gets a wrong value instead of an error. |
 | `result.stats` (case 1) | `{'input_tokens': 0, 'output_tokens': 0, 'cache_read_tokens': 0, 'llm_calls': 4, 'tool_calls': 0, 'tool_errors': 0, 'duration_ms': 179}` | One `echo` turn counts 4 LLM calls. |
 
 Consequence for plan 2: the real `Agent` path can be tested offline with `echo` (spec section 13
@@ -153,13 +155,13 @@ written by CLI commands.
 Consequence for plan 2: ingest and admit the rubric skill into each worker home, and name it in
 the worker's message. Whether its text changes a live model's output is not shown by `echo`.
 
-**Memory: failed to reach the turn.**
+**Memory: not made to work with the default config.**
 
 | Step | Outcome | Evidence |
 |---|---|---|
 | `openminion memory blocks pin active_mission "LESSON-MARKER-42 ..." --agent-id openminion` | failed: `--sqlite <path> is required when no factory override is set` | does not derive the store from `OPENMINION_HOME` |
 | same with `--sqlite $OPENMINION_HOME/.openminion/memory/memory.db`, then again with `.../state/brain/memory.db` | stored (`ok: true`, row in `sophiagraph_memory_blocks` of each db) | |
-| New process `Agent.run("What is the current mission?")` | block not used: `openminion status context-trace --session <id> --json` shows `memory_block_refs: []` and memory bucket `total_available: 0` on every trace | `spikes/s5_memory.py`. Not found: which store, scope ids or config the turn reads blocks from. |
+| New process `Agent.run("What is the current mission?")` | block not used: `openminion status context-trace --session <id> --json` shows `memory_block_refs: []` and memory bucket `total_available: 0` on every trace | `spikes/s5_memory.py`. Not found: which store, scope ids or config the turn reads blocks from. Untried: the default `agents.json` has `runtime.memory_dynamic_retrieval_enabled: false`; no positive control (a block known to reach a turn) was run. |
 
 Consequence for plan 2: use the spec's fallback (lessons file passed in the prompt). Memory
 stays a probe target in plan 4.
@@ -183,17 +185,18 @@ Server home `/tmp/om-spike/home-mcp`, client home `/tmp/om-spike/home-client`, p
 | Step | Outcome | Evidence |
 |---|---|---|
 | `openminion mcp serve` with default config | publishes nothing: raises `runtime.mcp_publish must be enabled with visible tools` | `cli/commands/mcp.py:741-761`; `runtime.mcp_publish.enabled` defaults to `false` (`base/config/mcp.py:501-525`) |
-| Set `runtime.mcp_publish = {enabled: true, include_tools: []}` in `agents.json`; raw JSON-RPC `initialize` + `tools/list` over stdio | worked: server `openminion 0.1.25`; **181 tools published, including `exec.run`, `file.write`, `git.commit`** | Rough edge (security): an empty `include_tools` publishes every runtime tool, not none. `tools/mcp/server/published.py:342-372` |
+| Set `runtime.mcp_publish = {enabled: true, include_tools: []}` in `agents.json`; raw JSON-RPC `initialize` + `tools/list` over stdio | worked: server `openminion 0.1.25`; 181 tools listed, including `exec.run`, `file.write`, `git.commit`. `tools/call` keeps policy: `exec.run` and `file.write` return `Denied by policy: operation requires explicit confirmation` (`isError: true`, nothing written), while `file.mkdir` executes (directory created). | Rough edge: an empty `include_tools` publishes every runtime tool, not none (`tools/mcp/server/published.py:427-430`); calls run through the normal registry and policy path (`published.py:447-497`). Transport is stdio only. |
 | `include_tools: ["time.*"]` | worked: 9 `time.*` tools published | |
 | Client: `openminion mcp add spikesrv --trusted --env OPENMINION_HOME=<server home> --command <openminion> mcp serve` | worked; the `--` form from the help text (`--command ... stdio command after --`) is rejected: `unrecognized arguments: -- ...` | Rough edge: help text and argument parsing disagree |
 | `openminion mcp browse spikesrv` | worked: lists the 9 tools with schemas and posture | |
 | `openminion tools run mcp.spikesrv.openminion_tool_time_now --json '{}' --runtime-source inproc` | worked: `ok: true`, `verified: true`, returns UTC and unix time | Client tool names are flattened (`mcp.<server>.openminion_tool_time_now`; the dotted remote name gives `tool_not_found`). Posture changes across the hop: remote `READ_ONLY` / `read_only` becomes client `WRITE_SAFE` / `local_mutation` (stricter, not unsafe). |
-| Publish a custom Python `@tool` (Hallmarked's own tool) through `mcp serve` | not supported without editing OpenMinion: `mcp serve` publishes the runtime registry only; `scaffold tool` writes into OpenMinion's own source tree (`src/openminion/tools/`); `scaffold plugin` produces a message-hook plugin (`on_message`/`on_response`), not a tool provider; authored tools have no create command (`toolctl` lists/promotes only) | `openminion scaffold tool|plugin`, `openminion toolctl --help` |
+| Publish a custom Python `@tool` (Hallmarked's own tool) through `mcp serve` | not found through the routes tried, and one route is untested: `mcp serve` publishes the runtime registry only; `scaffold tool` writes into OpenMinion's own source tree (`src/openminion/tools/`); `scaffold plugin` produces a message-hook plugin (`on_message`/`on_response`), not a tool provider; authored tools have no create command (`toolctl` lists/promotes only). Untested: `APIRuntime` loads tool plugins from the entry-point group `openminion.modules.tool.runtime.plugins` (`ToolModuleRegistrar`; `api/core/infrastructure.py:162-175`, `modules/tool/runtime/plugins.py:18-62`), so a separately installed package may be able to register tools that `mcp serve` then publishes. | `openminion scaffold tool|plugin`, `openminion toolctl --help` |
 | A second `Agent` calling the tool through MCP | not run: `echo` makes no tool calls and no live provider works here (S2) | |
 
 Consequence for plan 2/4: publishing `request_verified_review` and `verify_bundle` through
-`openminion mcp serve` is not possible without upstream changes; use the spec's fallback (a small
-standalone MCP server), and keep OpenMinion as the MCP client, which works. Always set
+`openminion mcp serve` was not achieved; the entry-point registrar route is the next thing to try,
+and the spec's fallback (a small standalone MCP server) remains available. OpenMinion as the MCP
+client works. Always set
 `include_tools` explicitly when enabling `mcp_publish`.
 
 ## S7. Bug candidates and issue drafts
@@ -204,18 +207,20 @@ Duplicate searches: `gh issue list --repo openminion/openminion --state all --se
 `mcp_publish include_tools`, `System message must be at the beginning`, `list(text)`,
 `generic output_type`, `coerce output`, `num_predict`, `max_output_tokens 128`, `doctor ollama`,
 `mcp serve publishes`, `publish all tools`, `multiple system messages`, `Agent provider per agent`,
-`subagent deadline` (2026-12-06).
+`subagent deadline` (2026-12-06), and `gh pr list --repo openminion/openminion --state all --search "<q>"` for
+`output_type list`, `_coerce_output`, `TypeAdapter`, `ollama think`, `num_predict`, `connection check`,
+`mcp_publish`, `include_tools`, `12,000 characters`.
 
 | Candidate | Reproduced? | Duplicate? | Draft |
 |---|---|---|---|
 | 1. `Handoff` reports `ok: True` on failure; no approval/timeout/cancel passed | partly: `ok: True` is hard-coded and `run_state` is passed through; a target that raises propagates the exception (not `ok: True`); a target that refuses an over-long task returns `ok: True` with `run_state: completed`, because the runtime itself reports the refusal as completed. Approval drop not shown (needs a tool-calling model). `spikes/bug1_handoff_ok.py` | **yes: #774** ("Handoff cannot bound or approve the delegated target run") | none |
-| 2A. Recovery tries only the first JSON object | yes, with control (`spikes/bug2_structured_output.py` case A) | overlaps #567 (`openminion: ` prefix) and #803 (wrong error after recovery); neither asks to try later objects | none; propose as a comment on #803 if wanted |
+| 2A. Recovery tries only the first JSON object | yes, with control (`spikes/bug2_structured_output.py` case A) | **yes: open PR #738** ("scan all balanced JSON object spans in Agent._coerce_output"); related #567, #803. First-object-only is the documented 0.1.x behaviour (`API_COMPATIBILITY.md:85-87`). | none |
 | 2B. `output_type=list[Model]` silently returns a list of characters | yes, with control (case B) | none found | `spikes/issues/output-type-list.md` |
 | 3. No public per-agent provider choice | still applies by reading: `Agent.__init__` has no provider parameter (`api/agent.py:69-84`) | none found | not drafted (no script) |
 | 4. `subagent()` deadline converted to a fixed duration once | still applies by reading: `_bounded_timeout_seconds(timeout_seconds, deadline_iso)` at creation (`api/handoff.py:294`) | none found | not drafted (no script) |
-| 5. Long prompts get a canned reply that then fails output validation | yes (S3 case 5: `This request is too long to start as a task: it has 13,201 characters`) | not searched separately | none |
+| 5. Long prompts get a canned reply that then fails output validation | yes (S3 case 5: `This request is too long to start as a task: it has 13,201 characters`) | **yes: #804** ("... over 12,000 characters returns a canned 'restate the task' reply as a completed run") | none |
 | New: Ollama connection check fails for thinking models | yes, root cause with curl (S2) | none found; related #898 | `spikes/issues/ollama-thinking-connection-check.md` |
-| New: Ollama turn HTTP 500 "System message must be at the beginning" | yes (S2) | **explained by #483** (memory and self-awareness system segments emitted after the user turn) | none; S2 output could be added to #483 as a second symptom |
-| New: empty `mcp_publish.include_tools` publishes all 181 tools | yes (S6) | none found | `spikes/issues/mcp-publish-empty-include.md` (flagged: may belong under SECURITY.md) |
+| New: Ollama turn HTTP 500 "System message must be at the beginning" | yes (S2) | likely #483 (memory and self-awareness system segments emitted after the user turn); cause inferred, request not captured (S2) | none; S2 output could be added to #483 as a second symptom |
+| New: empty `mcp_publish.include_tools` publishes all 181 tools | yes (S6) | none found (issues and PRs) | `spikes/issues/mcp-publish-empty-include.md` (rewritten after review: policy still gates exec/write; not a security report) |
 
 Nothing has been filed, commented or posted. Each draft needs the user's explicit yes.

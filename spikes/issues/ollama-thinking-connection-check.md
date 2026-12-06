@@ -1,4 +1,7 @@
-# Ollama provider check always fails for thinking models (128-token budget spent on thinking)
+# Ollama provider check fails when a thinking model thinks for more than 128 tokens
+
+> Before filing: reproduce once with an official thinking model (for example `qwen3`); so far only
+> the third-party model below was used.
 
 **Environment:** openminion 0.1.25 (PyPI), Python 3.12, Linux, Ollama local, model
 `hf.co/HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive:Q4_K_M` (capabilities: completion,
@@ -27,7 +30,7 @@ Same request made directly against Ollama:
 | `num_predict: 1024` | `ok` | `stop` |
 | `num_predict: 128, think: false` | `ok` | `stop` |
 
-The remediation text also prints a literal `{model}` placeholder:
+The remediation text also prints a literal `{model}` placeholder (`modules/llm/providers/ollama/adapter.py:333-334`: the second string line is not an f-string):
 `ensure the model is pulled: 'ollama pull {model}'`.
 
 ## Fix idea
