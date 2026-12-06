@@ -10,7 +10,7 @@ from hallmarked.bundle import BundleWriter
 from hallmarked.checks import CHECKS_VERSION, check_review
 from hallmarked.models import FindingStatus, parse_review
 from hallmarked.rubric import load_rubric, rubric_hash
-from hallmarked.signing import load_key, write_keypair
+from hallmarked.signing import load_key, sign, write_keypair
 from hallmarked.snapshot import GitSnapshot
 from hallmarked.verify import verify_bundle, verify_deep
 
@@ -74,7 +74,8 @@ def check(
     if key is not None:
         try:
             private_raw = load_key(key)
-        except (OSError, ValueError) as e:
+            sign(private_raw, b"hallmarked key check")
+        except Exception as e:
             raise _die(f"cannot read private key: {e}")
     if out.exists():
         raise _die(f"output folder already exists: {out}")
@@ -87,14 +88,14 @@ def check(
            "rubric_hash": rub_hash, "target": {"repo": str(repo), "base": base, "head": head}}
     try:
         writer = BundleWriter(out, job)
+        parsed, _ = parse_review(raw)
+        writer.add_snapshot(snap)
+        writer.seal_review(worker, 1, raw)
+        result = check_review(raw, snap, rub)
+        writer.add_check(worker, 1, result, parsed, snap)
+        root_hash = writer.close(private_raw)
     except OSError as e:
-        raise _die(f"cannot create bundle folder {out}: {e}")
-    parsed, _ = parse_review(raw)
-    writer.add_snapshot(snap)
-    writer.seal_review(worker, 1, raw)
-    result = check_review(raw, snap, rub)
-    writer.add_check(worker, 1, result, parsed, snap)
-    root_hash = writer.close(private_raw)
+        raise _die(f"cannot write bundle {out}: {e}")
 
     if not result.schema_valid:
         typer.echo(f"schema invalid: {_one_line(result.schema_error or '')}")

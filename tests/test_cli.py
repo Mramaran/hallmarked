@@ -143,3 +143,11 @@ def test_help_works():
     assert runner.invoke(app, ["--help"]).exit_code == 0
     for cmd in ("keygen", "check", "verify"):
         assert runner.invoke(app, [cmd, "--help"]).exit_code == 0
+
+
+def test_check_malformed_key_exit_2_and_no_bundle(tmp_path, make_repo):
+    repo, base, head = make_repo(BASE, HEAD)
+    bad = tmp_path / "bad.key"
+    bad.write_text("not a key\n")
+    r, out = _check(tmp_path, repo, base, head, key=bad)
+    assert r.exit_code == 2 and not out.exists()

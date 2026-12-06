@@ -1,6 +1,8 @@
 # Hallmarked
 
-Hallmarked runs several independent agent reviewers on a pull request or issue, keeps only the findings that survive mechanical checks and a cross-model judge, and leaves an evidence bundle anyone can verify and replay.
+**Goal:** Hallmarked runs several independent agent reviewers on a pull request or issue, keeps only the findings that survive mechanical checks and a cross-model judge, and leaves an evidence bundle anyone can verify and replay.
+
+What this repository does today: it checks a review file against a local git repo with mechanical rules, writes a signed, hash-chained evidence bundle, and verifies it offline. No model calls.
 
 ## Status
 
