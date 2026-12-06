@@ -2,7 +2,7 @@
 name = "hallmarked"
 version = "0.1.0"
 description = "Model-free checker that verifies a code review against a git repo and writes a signed evidence bundle."
-requires-python = ">=3.11.4"
+requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 dependencies = [
     "pydantic>=2",
