@@ -40,7 +40,7 @@ def test_read_diff_section_and_unknown(snap):
     section = read_diff(snap, "a.py")
     assert section.startswith("diff --git a/a.py b/a.py")
     assert "compute_total" in section and "crlf.txt" not in section
-    assert read_diff(snap, "nope.py") == ""
+    assert read_diff(snap, "nope.py") == "no diff section for nope.py"
 
 
 def test_read_diff_truncates(make_repo):
@@ -68,3 +68,56 @@ def test_build_agent_tools_names(snap):
     assert by["snapshot.read_file_lines"](path="a.py", start=1, end=1)["lines"] == ["1: def f():"]
     assert all(t.tool_decl.min_scope == "READ_ONLY" and t.tool_decl.idempotent for t in built)
     assert tools  # module import stays lazy for openminion
+
+
+def _repo(make_repo, base, head):
+    from hallmarked.snapshot import GitSnapshot
+    return GitSnapshot(*make_repo(base, head))
+
+
+def test_read_diff_pure_rename(make_repo):
+    body = "".join(f"row {i}\n" for i in range(30))
+    s = _repo(make_repo, {"old.py": body}, {"old.py": None, "new.py": body})
+    out = read_diff(s, "new.py")
+    assert "rename to new.py" in out and out.startswith("diff --git a/old.py b/new.py")
+
+
+def test_read_diff_rename_with_edits(make_repo):
+    body = "".join(f"row {i}\n" for i in range(30))
+    s = _repo(make_repo, {"old.py": body}, {"old.py": None, "new.py": body.replace("row 5\n", "row five\n")})
+    assert "new.py" in s.changed()
+    out = read_diff(s, "new.py")
+    assert out.startswith("diff --git a/old.py b/new.py") and "+row five" in out
+
+
+def test_read_diff_prefix_path_not_mixed(make_repo):
+    s = _repo(make_repo, {"a.py": "x = 1\n", "a.py.bak": "y = 1\n"},
+              {"a.py": "x = 2\n", "a.py.bak": "y = 2\n"})
+    out = read_diff(s, "a.py")
+    assert "+x = 2" in out and "a.py.bak" not in out and "y = 2" not in out
+
+
+def test_read_diff_unknown_and_unsafe_messages(snap):
+    assert read_diff(snap, "nope.py") == "no diff section for nope.py"
+    assert read_diff(snap, "../x").startswith("no diff section")
+
+
+def test_read_file_lines_symlink_and_odd_ranges(tmp_path):
+    import subprocess
+    from hallmarked.snapshot import GitSnapshot
+    from conftest import _git
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    for k, v in (("user.name", "T"), ("user.email", "t@x.invalid"), ("commit.gpgsign", "false")):
+        _git(repo, "config", k, v)
+    (repo / "t.txt").write_text("secret\n")
+    _git(repo, "add", "-A"); _git(repo, "commit", "-q", "-m", "b")
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "link").symlink_to("t.txt")
+    _git(repo, "add", "-A"); _git(repo, "commit", "-q", "-m", "h")
+    s = GitSnapshot(repo, base, _git(repo, "rev-parse", "HEAD"))
+    assert read_file_lines(s, "link", 1, 5)["lines"] == ["1: t.txt"]
+    for a, b in ((-5, 3), (1, 10**30), (10**30, 10**31), (5, 1), (0, 0)):
+        out = read_file_lines(s, "t.txt", a, b)
+        assert "path" in out and len(out["lines"]) <= 200
