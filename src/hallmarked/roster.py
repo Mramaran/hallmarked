@@ -50,14 +50,15 @@ class WorkerSpec(BaseModel):
 
 class Roster(BaseModel):
     workers: list[WorkerSpec]
+    judges: list[WorkerSpec] = Field(default_factory=list)
     concurrency: dict[str, int] = Field(default_factory=lambda: {"cortensor-portal": 1})
 
     @model_validator(mode="after")
     def _unique_ids(self) -> "Roster":
-        ids = [w.id for w in self.workers]
+        ids = [w.id for w in self.workers] + [j.id for j in self.judges]
         dupes = sorted({i for i in ids if ids.count(i) > 1})
         if dupes:
-            raise ValueError(f"duplicate worker ids: {dupes}")
+            raise ValueError(f"duplicate worker or judge ids: {dupes}")
         return self
 
     @field_validator("concurrency")
@@ -97,12 +98,14 @@ def check_roster(roster: Roster, allow_echo: bool) -> RosterVerdict:
     workers = roster.workers
     if not workers:
         return RosterVerdict(ok=False, reasons=["roster has no workers"])
-    echo = [w for w in workers if w.provider == ECHO]
+    judges = roster.judges
+    everyone = workers + judges
+    echo = [w for w in everyone if w.provider == ECHO]
     offline = bool(echo) and allow_echo
     if echo and not allow_echo:
         reasons.append("provider 'echo' is only allowed with --allow-echo")
-    if echo and len(echo) != len(workers):
-        reasons.append("echo workers cannot be mixed with live providers")
+    if echo and len(echo) != len(everyone):
+        reasons.append("echo workers and judges cannot be mixed with live providers")
     models = {normalise_model(w.model) for w in workers}
     providers = {w.provider for w in workers}
     if not offline:
@@ -111,6 +114,11 @@ def check_roster(roster: Roster, allow_echo: bool) -> RosterVerdict:
                            "(the same model through two providers counts once)")
         if len(providers) < 2:
             reasons.append("need at least two different providers")
+    if judges:
+        if len(judges) < 2:
+            reasons.append("need at least two judges")
+        elif not offline and len({j.provider for j in judges}) < 2:
+            reasons.append("need judges on at least two different providers")
     reduced = len(models) < len(workers)
     return RosterVerdict(ok=not reasons, reduced=reduced,
                          offline=offline, reasons=reasons)

@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from hallmarked.models import Finding, validation_text
+from hallmarked.roster import WorkerSpec, normalise_model
 
 MESSAGE_LIMIT = 11000
 _FIELD_CLIP = 3000
@@ -141,3 +142,69 @@ def chunk_findings(findings: list[tuple[int, Finding]], questions: list[str],
     if current:
         chunks.append(current)
     return chunks
+
+
+REASON_AGREE = "judges agree"
+REASON_SECOND_SETTLES = "second opinion settles"
+REASON_NO_MATCH = "no two votes match"
+REASON_SECOND_FAILED = "second opinion failed"
+REASON_CRITICAL = "critical and not unanimous"
+REASON_NO_PAIR = "no eligible judge pair"
+REASON_NO_SECOND = "no eligible second opinion"
+
+_OUTCOME = {"uphold": "upheld_by_judges", "reject": "rejected_by_judges"}
+
+
+def assign_judges(writer_model: str, judges: list[WorkerSpec]) -> tuple[WorkerSpec, WorkerSpec] | None:
+    """First two judges, in roster order, whose model differs from the writer's and whose
+    providers differ from each other; None if there is no such pair."""
+    writer = normalise_model(writer_model)
+    eligible = [j for j in judges if normalise_model(j.model) != writer]
+    for i, first in enumerate(eligible):
+        for second in eligible[i + 1:]:
+            if first.provider != second.provider:
+                return first, second
+    return None
+
+
+def pick_second_opinion(writer_model: str, pair: tuple[WorkerSpec, WorkerSpec],
+                        pool: list[WorkerSpec]) -> WorkerSpec | None:
+    """First entry of pool (judges, then workers, roster order) whose model is neither judge's
+    nor the writer's; None if there is none."""
+    banned = {normalise_model(writer_model)} | {normalise_model(j.model) for j in pair}
+    for candidate in pool:
+        if normalise_model(candidate.model) not in banned:
+            return candidate
+    return None
+
+
+def _firm(vote: str | None) -> str | None:
+    return vote if vote in _OUTCOME else None
+
+
+def needs_second_opinion(severity: str, first: str | None, second: str | None) -> bool:
+    """True unless both judges cast the same non-unsure overall (None counts as unsure).
+    Severity does not change this: critical findings are only checked for unanimity in decide."""
+    a = _firm(first)
+    return a is None or a != _firm(second)
+
+
+def decide(severity: str, first: str | None, second: str | None,
+           third: str | None) -> tuple[str, str]:
+    """(outcome, reason) for one judged finding; reasons are the REASON_* constants. Votes are
+    overall values or None (failed/absent, equivalent to unsure). `third` is the second opinion;
+    it is ignored when the first two judges agree, unless the finding is critical, where a
+    differing third vote breaks unanimity."""
+    critical = str(getattr(severity, "value", severity)) == "critical"
+    a, b, c = _firm(first), _firm(second), _firm(third)
+    if a is not None and a == b:
+        if critical and third is not None and c != a:
+            return "disputed", REASON_CRITICAL
+        return _OUTCOME[a], REASON_AGREE
+    if third is None:
+        return "disputed", REASON_SECOND_FAILED
+    if c is None or c not in (a, b):
+        return "disputed", REASON_NO_MATCH
+    if critical:
+        return "disputed", REASON_CRITICAL
+    return _OUTCOME[c], REASON_SECOND_SETTLES
