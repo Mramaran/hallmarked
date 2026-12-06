@@ -88,3 +88,23 @@ def test_bundle_with_extracted_reply_verifies(tmp_path, snap, rubric):
     w.add_check("w1", 1, check_review(text, snap, rubric), review, snap)
     w.close(private_raw)
     assert verify_bundle(tmp_path / "b", public_raw).ok
+
+
+def _extracted_flag(tmp_path, rubric, reply):
+    w = BundleWriter(tmp_path / "b", {"id": "j", "checks_version": "1", "rubric": rubric.model_dump()})
+    record_reply(w, "w1", 1, reply, extract_review_text(reply))
+    return json.loads((tmp_path / "b" / "replies" / "w1.attempt1.json").read_text())["extracted"]
+
+
+def test_extracted_flag_ignores_surrounding_whitespace(tmp_path, rubric):
+    review = review_with()
+    assert _extracted_flag(tmp_path, rubric, review + "\n") is False
+
+
+def test_extracted_flag_ignores_leading_whitespace(tmp_path, rubric):
+    review = review_with()
+    assert _extracted_flag(tmp_path, rubric, "  " + review) is False
+
+
+def test_extracted_flag_true_when_prefix_removed(tmp_path, rubric):
+    assert _extracted_flag(tmp_path, rubric, "openminion: " + review_with()) is True

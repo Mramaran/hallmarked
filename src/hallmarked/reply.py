@@ -22,6 +22,7 @@ def extract_review_text(reply: str, agent_name: str = "openminion") -> str:
     if _is_json(rest):  # any complete JSON value (object, list, ...) is left for check_review
         return rest
     decoder = json.JSONDecoder()
+    # the first object carrying no_issues_found wins; the full raw reply is kept beside it
     pos = rest.find("{")
     while pos != -1:
         try:
@@ -37,5 +38,5 @@ def extract_review_text(reply: str, agent_name: str = "openminion") -> str:
 
 def record_reply(writer: BundleWriter, worker: str, attempt: int, reply: str, review_text: str) -> str:
     writer.add_json(f"replies/{worker}.attempt{attempt}.json",
-                    {"raw": reply, "extracted": review_text != reply.strip()}, kind="worker_reply")
+                    {"raw": reply, "extracted": review_text.strip() != reply.strip()}, kind="worker_reply")
     return writer.seal_review(worker, attempt, review_text)
