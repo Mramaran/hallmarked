@@ -137,3 +137,24 @@ def test_base_branch_selects_real_base(remote, tmp_path):
 def test_bad_base_branch(remote, tmp_path, bad):
     with pytest.raises(ValueError):
         fetch_pr(f"file://{remote[0]}", 7, tmp_path / "c", base_branch=bad)
+
+
+def _config(repo, key):
+    done = subprocess.run(["git", "-C", str(repo), "config", "--get", key], env=_ENV, capture_output=True)
+    return done.stdout.decode().strip() if done.returncode == 0 else None
+
+
+def test_fresh_clone_is_a_full_clone(remote, tmp_path):
+    repo, _, _ = fetch_pr(f"file://{remote[0]}", 7, tmp_path / "cache")
+    assert _config(repo, "remote.origin.promisor") is None
+    assert _config(repo, "extensions.partialclone") is None
+
+
+def test_partial_clone_cache_refused(remote, tmp_path):
+    bare = remote[0]
+    git(bare, "config", "uploadpack.allowFilter", "true")
+    cache = tmp_path / "cache"
+    git(tmp_path, "clone", "-q", "--filter=blob:none", "--no-checkout", f"file://{bare}", str(cache))
+    assert _config(cache, "remote.origin.promisor") == "true"
+    with pytest.raises(GitError, match="partial clone; delete .*cache and retry"):
+        fetch_pr(f"file://{bare}", 7, cache)

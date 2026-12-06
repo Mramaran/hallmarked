@@ -55,10 +55,24 @@ def _checked_branch(name: str) -> str:
     return name
 
 
+def _config_value(repo: Path, key: str) -> str | None:
+    try:
+        return _git(["config", "--get", key], cwd=repo).strip()
+    except GitError:  # exit 1: key not set
+        return None
+
+
+def _is_partial(repo: Path) -> bool:
+    """A partial clone fetches missing blobs lazily, mid-review; the cache must be a full clone."""
+    promisor = _config_value(repo, "remote.origin.promisor")
+    return (promisor or "").lower() in ("true", "yes", "on", "1") or bool(_config_value(repo, "extensions.partialclone"))
+
+
 def fetch_pr(remote_url: str, number: int, cache_dir: Path,
              base_branch: str | None = None) -> tuple[Path, str, str]:
     """Clone (or reuse) `cache_dir`, fetch the PR head and the base branch, and return
-    (repo_dir, base_sha, head_sha) where base_sha is their merge-base.
+    (repo_dir, base_sha, head_sha) where base_sha is their merge-base. The cache is a full
+    clone; a cache made as a partial clone is refused (GitError) rather than fetched lazily.
 
     Without `base_branch` the remote's default branch is assumed to be the PR's base; for a
     PR into another branch (release, stacked) pass that branch's name, or the reviewed diff
@@ -78,11 +92,13 @@ def fetch_pr(remote_url: str, number: int, cache_dir: Path,
         origin = _git(["config", "--get", "remote.origin.url"], cwd=repo).strip()
         if origin != remote_url:
             raise GitError(f"cache {repo} has origin {origin!r}, not {remote_url!r}")
+        if _is_partial(repo):
+            raise GitError(f"cache was cloned as a partial clone; delete {repo} and retry")
     else:
         repo.parent.mkdir(parents=True, exist_ok=True)
-        _git(["clone", "--filter=blob:none", "--no-checkout", "--", remote_url, str(repo)])
+        _git(["clone", "--no-checkout", "--", remote_url, str(repo)])
     pr_ref, base_ref = f"refs/hallmarked/pr-{number}", "refs/hallmarked/base"
-    _git(["fetch", "--filter=blob:none", "--no-tags", "--force", "--", remote_url,
+    _git(["fetch", "--no-tags", "--force", "--", remote_url,
           f"+refs/pull/{number}/head:{pr_ref}", f"+{default_ref}:{base_ref}"], cwd=repo)
     head = _git(["rev-parse", "--verify", f"{pr_ref}^{{commit}}"], cwd=repo).strip()
     base_tip = _git(["rev-parse", "--verify", f"{base_ref}^{{commit}}"], cwd=repo).strip()

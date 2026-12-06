@@ -190,3 +190,8 @@ def test_repo_owned_by_another_user_works_from_a_subfolder(make_repo, tmp_path, 
     sub.mkdir()
     # Pointing at a subfolder still resolves to the same repository and must work.
     assert GitSnapshot(sub, base, head).head_sha == head
+
+
+def test_git_env_disables_lazy_fetch():
+    from hallmarked.snapshot import _git_env
+    assert _git_env()["GIT_NO_LAZY_FETCH"] == "1"

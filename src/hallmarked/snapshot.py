@@ -17,7 +17,8 @@ _SIMPLE_ESCAPES = {"t": "\t", "n": "\n", "r": "\r", '"': '"', "\\": "\\", "a": "
 def _git_env(**extra: str) -> dict[str, str]:
     """Environment that keeps git's behaviour independent of the user's git configuration."""
     env = dict(os.environ)
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, LC_ALL="C", **extra)
+    # GIT_NO_LAZY_FETCH: in a partial clone a missing object fails at once instead of being fetched.
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, LC_ALL="C", GIT_NO_LAZY_FETCH="1", **extra)
     return env
 
 
@@ -199,12 +200,13 @@ class GitSnapshot:
         self._changed: dict[str, tuple[tuple[int, int], ...]] | None = None
 
     def _git(self, *args: str, stdin: bytes | None = None, ok: tuple[int, ...] = (0,),
-             cwd: Path | None = None) -> bytes:
+             cwd: Path | None = None, quiet: bool = False) -> bytes:
+        """`quiet`: any stderr output is a failure even with an accepted exit code."""
         argv = ["git", *(["-C", str(self.repo_dir)] if cwd is None else []),
                 "-c", f"safe.directory={self._safe_dir}", *args]
         done = subprocess.run(argv, input=stdin, capture_output=True, cwd=cwd, check=False,
                               env=_git_env())
-        if done.returncode not in ok:
+        if done.returncode not in ok or (quiet and done.stderr.strip()):
             err = done.stderr.decode("utf-8", errors="replace").strip()
             raise GitError(f"git {' '.join(args[:3])} failed ({done.returncode}): {err}")
         return done.stdout
@@ -241,7 +243,8 @@ class GitSnapshot:
 
     def identifiers(self) -> frozenset[str]:
         if self._identifiers is None:
-            raw = self._git("grep", "-ohIE", IDENT_RE.pattern, self.head_sha, ok=(0, 1))
+            # exit 1 means "no match" but also "unable to read" a blob, which only stderr tells apart
+            raw = self._git("grep", "-ohIE", IDENT_RE.pattern, self.head_sha, ok=(0, 1), quiet=True)
             self._identifiers = frozenset(raw.decode("utf-8", errors="replace").split())
         return self._identifiers
 
