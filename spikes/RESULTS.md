@@ -136,3 +136,23 @@ stays a probe target in plan 4.
 
 Consequence for plan 2: none (canary scheduling belongs to plan 4); fallback per spec is system
 cron.
+
+## S6. MCP publishing
+
+Server home `/tmp/om-spike/home-mcp`, client home `/tmp/om-spike/home-client`, provider `echo`.
+
+| Step | Outcome | Evidence |
+|---|---|---|
+| `openminion mcp serve` with default config | publishes nothing: raises `runtime.mcp_publish must be enabled with visible tools` | `cli/commands/mcp.py:741-761`; `runtime.mcp_publish.enabled` defaults to `false` (`base/config/mcp.py:501-525`) |
+| Set `runtime.mcp_publish = {enabled: true, include_tools: []}` in `agents.json`; raw JSON-RPC `initialize` + `tools/list` over stdio | worked: server `openminion 0.1.25`; **181 tools published, including `exec.run`, `file.write`, `git.commit`** | Rough edge (security): an empty `include_tools` publishes every runtime tool, not none. `tools/mcp/server/published.py:342-372` |
+| `include_tools: ["time.*"]` | worked: 9 `time.*` tools published | |
+| Client: `openminion mcp add spikesrv --trusted --env OPENMINION_HOME=<server home> --command <openminion> mcp serve` | worked; the `--` form from the help text (`--command ... stdio command after --`) is rejected: `unrecognized arguments: -- ...` | Rough edge: help text and argument parsing disagree |
+| `openminion mcp browse spikesrv` | worked: lists the 9 tools with schemas and posture | |
+| `openminion tools run mcp.spikesrv.openminion_tool_time_now --json '{}' --runtime-source inproc` | worked: `ok: true`, `verified: true`, returns UTC and unix time | Client tool names are flattened (`mcp.<server>.openminion_tool_time_now`; the dotted remote name gives `tool_not_found`). Posture changes across the hop: remote `READ_ONLY` / `read_only` becomes client `WRITE_SAFE` / `local_mutation` (stricter, not unsafe). |
+| Publish a custom Python `@tool` (Hallmarked's own tool) through `mcp serve` | not supported without editing OpenMinion: `mcp serve` publishes the runtime registry only; `scaffold tool` writes into OpenMinion's own source tree (`src/openminion/tools/`); `scaffold plugin` produces a message-hook plugin (`on_message`/`on_response`), not a tool provider; authored tools have no create command (`toolctl` lists/promotes only) | `openminion scaffold tool|plugin`, `openminion toolctl --help` |
+| A second `Agent` calling the tool through MCP | not run: `echo` makes no tool calls and no live provider works here (S2) | |
+
+Consequence for plan 2/4: publishing `request_verified_review` and `verify_bundle` through
+`openminion mcp serve` is not possible without upstream changes; use the spec's fallback (a small
+standalone MCP server), and keep OpenMinion as the MCP client, which works. Always set
+`include_tools` explicitly when enabling `mcp_publish`.
