@@ -30,14 +30,16 @@ def run_worker(tmp_path, make_repo, provider="echo", review=None, name="w1", use
     return job, done, out
 
 
-def test_echo_reply_passes_extract_and_parse(tmp_path, make_repo):
+def test_echo_reply_passes_extract_and_parse(tmp_path, make_repo, monkeypatch):
+    croot = tmp_path / "leaked-config-root"
+    monkeypatch.setenv("OPENMINION_CONFIG_ROOT", str(croot))  # must not reach the worker's openminion
     job, done, out = run_worker(tmp_path, make_repo)
     assert done.returncode == 0, done.stderr
     assert out["error"] is None and out["worker"] == "w1" and out["attempt"] == 1
     review, err = parse_review(extract_review_text(out["reply"]))
     assert err is None and review is not None and len(review.findings) == 1
     assert out["stats"] and out["openminion_version"] and out["elapsed_s"] > 0
-    assert (job / "homes" / "w1" / ".openminion" / "agents.json").is_file()
+    assert (job / "homes" / "w1" / ".openminion" / "agents.json").is_file() and not croot.exists()
     assert (job / "homes" / "w1" / "skills-src" / "hallmarked-code-review" / "SKILL.md").is_file()
     lines = [json.loads(x) for x in (job / "findings" / "w1.jsonl").read_text().splitlines()]
     ops = [l["operation"] for l in lines]

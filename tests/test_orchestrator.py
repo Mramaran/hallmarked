@@ -205,3 +205,78 @@ def test_missing_worker_command_is_a_recorded_failure(tmp_path, setup):
     assert res.status == "rejected"
     verified(res, pub)
     assert read(res.bundle_root, "replies/w1.attempt1.json")["error"].startswith("launch failed")
+
+
+def test_snapshot_failure_blocks_before_any_setup(tmp_path, make_repo):
+    from conftest import _git
+    repo, base, head = make_repo(BASE, HEAD)
+    snap = GitSnapshot(repo, base, head)  # diff already read; blobs are needed later
+    blob = _git(repo, "rev-parse", f"{head}:a.py")
+    (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+    priv, pub = generate_keypair()
+    job = tmp_path / "job"
+    res = run_job(job, snap, echo_roster("w1"), RUBRIC_DIR, Budgets(), allow_echo=True,
+                  private_key=priv, worker_cmd=["false"])
+    assert res.status == "blocked" and res.reviews == []
+    verified(res, pub)
+    reasons = read(res.bundle_root, "result.json")["reasons"]
+    assert len(reasons) == 1 and reasons[0].startswith("snapshot failed: ")
+    assert not (job / "homes").exists() and not (job / "specs").exists()
+
+
+@pytest.mark.slow
+def test_serial_provider_env_isolation_and_silent_crash(tmp_path, setup, monkeypatch):
+    snap, priv, pub, _ = setup
+    croot = tmp_path / "leaked-config-root"
+    monkeypatch.setenv("OPENMINION_CONFIG_ROOT", str(croot))
+    monkeypatch.setenv("OPENMINION_SOME_SETTING", "x")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-not-for-echo")
+    monkeypatch.setenv("CORTENSOR_API_KEY", "not-for-echo")
+    times = tmp_path / "times.log"
+    # records start/end, dumps its env, then dies without writing an out file
+    cmd = ["sh", "-c", f'echo "start $(date +%s%N)" >> "{times}"; env > "$0.env"; sleep 0.3; '
+                       f'echo "end $(date +%s%N)" >> "{times}"; exit 3']
+    roster = Roster(workers=[WorkerSpec(id=i, provider="echo", model=f"echo-{i}") for i in ("w1", "w2", "w3")],
+                    concurrency={"echo": 1})
+    job = tmp_path / "job"
+    res = run_job(job, snap, roster, RUBRIC_DIR,
+                  Budgets(worker_timeout_s=100, max_attempts=1, max_model_calls=60),
+                  allow_echo=True, private_key=priv, worker_cmd=cmd)
+    assert res.status == "rejected"
+    verified(res, pub)
+    root = res.bundle_root
+
+    # T6: concurrency 1 -> strictly start, end, start, end ...
+    kinds = [line.split()[0] for line in times.read_text().splitlines()]
+    assert kinds == ["start", "end"] * 3
+    # M7: non-zero exit without an out file is a recorded failure
+    for w in ("w1", "w2", "w3"):
+        assert read(root, f"replies/{w}.attempt1.json")["error"] == "worker exited 3 without an output file"
+    # I2: no OPENMINION_* besides the worker's home, no other provider's key
+    env = dict(line.split("=", 1) for line in
+               (job / "specs" / "w1.attempt1.json.env").read_text().splitlines() if "=" in line)
+    assert env["OPENMINION_HOME"] == str(job / "homes" / "w1")
+    assert not [k for k in env if k.startswith("OPENMINION_") and k != "OPENMINION_HOME"]
+    assert "OPENAI_API_KEY" not in env and "CORTENSOR_API_KEY" not in env
+    assert (job / "homes" / "w1" / ".openminion" / "agents.json").is_file() and not croot.exists()
+    # I3: turn timeout and step cap
+    spec = json.loads((job / "specs" / "w1.attempt1.json").read_text())
+    assert spec["turn_timeout_s"] == 70
+    agents = json.loads((job / "homes" / "w1" / ".openminion" / "agents.json").read_text())
+    assert agents["runtime"]["agent_loop_max_steps"] == 20  # max(4, 60 // (3 workers * 1 attempt))
+
+
+def test_turn_timeout_floor_and_target_has_no_local_path(tmp_path, setup, monkeypatch):
+    from hallmarked.orchestrator import turn_timeout_for
+    assert turn_timeout_for(900) == 870 and turn_timeout_for(40) == 30
+    assert Budgets().worker_timeout_s == 900 and Budgets().preflight_timeout_s == 600
+    snap, priv, pub, _ = setup
+    res = run_job(tmp_path / "job", snap, echo_roster("w1", "w2"), RUBRIC_DIR, Budgets(), allow_echo=False,
+                  private_key=priv, worker_cmd=["false"])
+    text = (res.bundle_root / "job.json").read_text()
+    assert str(tmp_path) not in text
+    assert read(res.bundle_root, "job.json")["target"] == {
+        "repo": snap.repo_dir.name, "base": snap.base_sha, "head": snap.head_sha}
+    res2 = run_job(tmp_path / "job2", snap, echo_roster("w1", "w2"), RUBRIC_DIR, Budgets(), allow_echo=False,
+                   private_key=priv, worker_cmd=["false"], target={"remote_url": "u", "pr": 1})
+    assert read(res2.bundle_root, "job.json")["target"] == {"remote_url": "u", "pr": 1}

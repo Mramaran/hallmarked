@@ -1,6 +1,7 @@
 """Job runner: a fixed sequence of plain-Python steps; no model decides control flow.
 
-Order: roster rules -> prepare and preflight every worker home -> snapshot -> attempt 1 for all
+Order: roster rules -> snapshot data read from git (a git failure blocks the job before any paid
+call) -> prepare and preflight every worker home -> snapshot written -> attempt 1 for all
 workers (concurrent within per-provider limits) -> record each finished attempt on this thread
 (reply, sealed review, check) -> attempt 2 for workers whose review is not mechanically
 acceptable, with feedback from their own failed checks only -> status -> close and sign.
@@ -22,13 +23,13 @@ from typing import Any
 
 from hallmarked.bundle import BundleWriter
 from hallmarked.checks import CHECKS_VERSION, check_review
-from hallmarked.findings import FindingsLog, scrub
+from hallmarked.findings import FindingsLog, openminion_version, scrub
 from hallmarked.models import ReviewCheck, parse_review
 from hallmarked.reply import extract_review_text, record_reply
 from hallmarked.roster import Roster, WorkerSpec, check_roster, preflight
 from hallmarked.rubric import load_rubric, rubric_hash
-from hallmarked.snapshot import GitSnapshot
-from hallmarked.worker import _openminion_version, prepare_home
+from hallmarked.snapshot import GitError, GitSnapshot
+from hallmarked.worker import clean_env, prepare_home
 
 ORCHESTRATOR_LOG = "orchestrator"
 _POLL_S = 0.1
@@ -41,7 +42,18 @@ class Budgets:
     max_tokens: int = 400_000
     wall_clock_s: float = 1800
     max_attempts: int = 2
-    worker_timeout_s: float = 600
+    worker_timeout_s: float = 900
+    preflight_timeout_s: float = 600
+
+
+def turn_timeout_for(worker_timeout_s: float) -> float:
+    """agent.run timeout: 30 s under the worker's kill timeout, never below 30 s."""
+    return max(30, worker_timeout_s - 30)
+
+
+def max_steps_for(budgets: "Budgets", workers: int) -> int:
+    """runtime.agent_loop_max_steps per worker home, so one turn cannot use the whole call budget."""
+    return max(4, budgets.max_model_calls // (max(1, workers) * max(1, budgets.max_attempts)))
 
 
 @dataclass(frozen=True)
@@ -159,17 +171,18 @@ class _Job:
 
     def _preflight_all(self, writer: BundleWriter) -> list[str]:
         reasons = []
+        max_steps = max_steps_for(self.budgets, len(self.roster.workers))
         for w in self.roster.workers:
             home = self.job_dir / "homes" / w.id
             try:
                 with self.log.call("setup", "prepare_home", w.provider, w.model):
-                    prepare_home(home, w.provider, w.model, self.rubric_dir, log=self.log)
+                    prepare_home(home, w.provider, w.model, self.rubric_dir, log=self.log, max_steps=max_steps)
             except Exception as exc:  # noqa: BLE001 - becomes a blocked reason, never a crash
                 result = {"ok": False, "summary": {}, "failed_checks": [],
                           "reason": scrub(f"prepare_home failed: {type(exc).__name__}: {exc}")[:_ERR_MAX]}
             else:
                 with self.log.call("preflight", "doctor --check-turn", w.provider, w.model) as rec:
-                    result = preflight(home)
+                    result = preflight(home, timeout_s=self.budgets.preflight_timeout_s, provider=w.provider)
                     rec["message"] = result.get("reason")
             writer.add_json(f"preflight/{w.id}.json", result, kind="preflight")
             if not result.get("ok"):
@@ -183,7 +196,8 @@ class _Job:
         spec = {"job_dir": str(self.job_dir), "worker": w.id, "attempt": attempt,
                 "provider": w.provider, "model": w.model, "repo_dir": str(self.snapshot.repo_dir),
                 "base_sha": self.snapshot.base_sha, "head_sha": self.snapshot.head_sha,
-                "rubric_dir": str(self.rubric_dir), "feedback": feedback, "message_file": message_file}
+                "rubric_dir": str(self.rubric_dir), "feedback": feedback, "message_file": message_file,
+                "turn_timeout_s": turn_timeout_for(self.budgets.worker_timeout_s)}
         if feedback is not None:
             writer.add_json(f"feedback/{w.id}.attempt{attempt}.json", {"feedback": feedback}, kind="feedback")
         spec_path = self.job_dir / "specs" / f"{w.id}.attempt{attempt}.json"
@@ -194,7 +208,8 @@ class _Job:
         fh = open(log_path, "wb")
         try:
             proc = subprocess.Popen([*self.worker_cmd, str(spec_path)], stdin=subprocess.DEVNULL,
-                                    stdout=fh, stderr=subprocess.STDOUT, start_new_session=True)
+                                    stdout=fh, stderr=subprocess.STDOUT, start_new_session=True,
+                                    env=clean_env(self.job_dir / "homes" / w.id, w.provider))
         except BaseException:
             fh.close()
             raise
@@ -308,7 +323,9 @@ class _Job:
 def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Path, budgets: Budgets, *,
             allow_echo: bool = False, private_key: bytes | None = None,
             message_files: dict[str, list[Path]] | None = None,
-            worker_cmd: list[str] | None = None) -> JobResult:
+            worker_cmd: list[str] | None = None, target: dict | None = None) -> JobResult:
+    """`target` is recorded as job.json's target and must hold no local paths; without it the
+    repository's folder name and the snapshot's SHAs are recorded."""
     job_dir = Path(job_dir).resolve()
     rubric_dir = Path(rubric_dir).resolve()
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -324,16 +341,25 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
         "checks_version": CHECKS_VERSION,
         "rubric": job.rubric.model_dump(),
         "rubric_hash": rubric_hash(rubric_dir),
-        "target": {"repo": str(snapshot.repo_dir), "base": snapshot.base_sha, "head": snapshot.head_sha},
+        "target": dict(target) if target is not None else {
+            "repo": Path(snapshot.repo_dir).name, "base": snapshot.base_sha, "head": snapshot.head_sha},
         "roster": roster.model_dump(),
         "budgets": asdict(budgets),
-        "openminion_version": _openminion_version(),
+        "openminion_version": openminion_version(),
         "offline": verdict.offline,
         "reduced": verdict.reduced,
     }
     writer = BundleWriter(job_dir / "bundle", meta)
     if reasons:
         return job._finish(writer, "blocked", reasons)
+
+    try:  # read (and cache) everything the bundle and the checks need from git before any paid call
+        snapshot.tree()
+        snapshot.identifiers()
+        snapshot.changed()
+        _ = snapshot.diff
+    except (GitError, OSError) as exc:
+        return job._finish(writer, "blocked", [scrub(f"snapshot failed: {exc}")[:_ERR_MAX]])
 
     reasons = job._preflight_all(writer)
     if reasons:

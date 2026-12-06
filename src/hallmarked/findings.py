@@ -64,14 +64,15 @@ def _scrub_leaves(obj: Any, secrets: tuple[str, ...],
     return obj
 
 
-def _openminion_version() -> str | None:
+def openminion_version() -> str | None:
+    """Installed OpenMinion version, or None when it is not installed."""
     try:
         return metadata.version("openminion")
     except metadata.PackageNotFoundError:
         return None
 
 
-_VERSION = _openminion_version()
+_VERSION = openminion_version()
 
 
 def note_workaround(record: dict[str, Any], reason: str) -> None:

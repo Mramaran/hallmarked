@@ -111,7 +111,7 @@ def test_preflight_uninitialised_home_does_not_raise(tmp_path):
 
 
 def test_preflight_missing_cli_does_not_raise(tmp_path, monkeypatch):
-    monkeypatch.setattr("hallmarked.roster._cli", lambda: str(tmp_path / "nope"))
+    monkeypatch.setattr("hallmarked.roster.openminion_cli", lambda: str(tmp_path / "nope"))
     out = preflight(tmp_path)
     assert out["ok"] is False and out["reason"]
 
@@ -120,7 +120,7 @@ def test_preflight_non_utf8_output_does_not_raise(tmp_path, monkeypatch):
     fake = tmp_path / "fakecli"
     fake.write_bytes(b"#!/bin/sh\nprintf '\\377\\376 not json'\nexit 0\n")
     fake.chmod(0o755)
-    monkeypatch.setattr("hallmarked.roster._cli", lambda: str(fake))
+    monkeypatch.setattr("hallmarked.roster.openminion_cli", lambda: str(fake))
     out = preflight(tmp_path)
     assert out["ok"] is False and out["reason"]
 
@@ -129,7 +129,7 @@ def test_preflight_non_utf8_inside_valid_json_is_tolerated(tmp_path, monkeypatch
     fake = tmp_path / "fakecli"
     fake.write_bytes(b"#!/bin/sh\nprintf '{\"summary\":{\"ok\":true},\"checks\":[{\"id\":\"x\",\"status\":\"fail\",\"message\":\"bad \\377\"}]}'\n")
     fake.chmod(0o755)
-    monkeypatch.setattr("hallmarked.roster._cli", lambda: str(fake))
+    monkeypatch.setattr("hallmarked.roster.openminion_cli", lambda: str(fake))
     out = preflight(tmp_path)
     assert out["ok"] is False and out["failed_checks"][0]["name"] == "x"
 
@@ -146,7 +146,7 @@ def test_preflight_timeout_parameter(tmp_path, monkeypatch):
     fake = tmp_path / "fakecli"
     fake.write_text("#!/bin/sh\nsleep 5\n")
     fake.chmod(0o755)
-    monkeypatch.setattr("hallmarked.roster._cli", lambda: str(fake))
+    monkeypatch.setattr("hallmarked.roster.openminion_cli", lambda: str(fake))
     out = preflight(tmp_path, timeout_s=0.5)
     assert out["ok"] is False and out["reason"]
 
@@ -186,3 +186,21 @@ def test_echo_mixed_with_live_rejected_even_with_flag():
     for allow in (False, True):
         v = check_roster(r, allow_echo=allow)
         assert not v.ok and any("mixed" in x for x in v.reasons)
+
+
+def test_preflight_env_is_clean_and_default_timeout(tmp_path, monkeypatch):
+    import inspect
+    assert inspect.signature(preflight).parameters["timeout_s"].default == 600
+    dump = tmp_path / "env.txt"
+    fake = tmp_path / "fakecli"
+    fake.write_text(f"#!/bin/sh\nenv > '{dump}'\nprintf '{{\"summary\":{{\"ok\":true}},\"checks\":[]}}'\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr("hallmarked.roster.openminion_cli", lambda: str(fake))
+    monkeypatch.setenv("OPENMINION_CONFIG_ROOT", str(tmp_path / "elsewhere"))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-x")
+    monkeypatch.setenv("CORTENSOR_API_KEY", "c-x")
+    out = preflight(tmp_path / "home", provider="cortensor-portal")
+    assert out["ok"] is True
+    env = dict(l.split("=", 1) for l in dump.read_text().splitlines() if "=" in l)
+    assert env["OPENMINION_HOME"] == str(tmp_path / "home") and "OPENMINION_CONFIG_ROOT" not in env
+    assert "OPENAI_API_KEY" not in env and env["CORTENSOR_API_KEY"] == "c-x"

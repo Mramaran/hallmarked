@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -11,11 +10,11 @@ import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from hallmarked.findings import scrub
-from hallmarked.worker import _cli
+from hallmarked.worker import clean_env, openminion_cli
 
 ECHO = "echo"
 DEFAULT_CONCURRENCY = 2
-_PREFLIGHT_TIMEOUT_S = 180
+_PREFLIGHT_TIMEOUT_S = 600
 _MSG_TAIL = 300
 
 
@@ -122,10 +121,15 @@ def _failed(reason: str, checks: list[dict] | None = None, summary: Any = None) 
             "failed_checks": checks or [], "reason": scrub(reason)[:_MSG_TAIL * 2]}
 
 
-def preflight(worker_home: Path, timeout_s: float = _PREFLIGHT_TIMEOUT_S) -> dict:
-    """Run `openminion doctor --check-turn --json` for one worker home. Never raises."""
-    env = {**os.environ, "OPENMINION_HOME": str(worker_home)}
-    argv = [_cli(), "doctor", "--check-turn", "--json"]
+def preflight(worker_home: Path, timeout_s: float = _PREFLIGHT_TIMEOUT_S, provider: str | None = None) -> dict:
+    """Run `openminion doctor --check-turn --json` for one worker home. Never raises.
+
+    The check turn is a real (paid) model call for a live provider."""
+    try:
+        env = clean_env(Path(worker_home), provider)
+        argv = [openminion_cli(), "doctor", "--check-turn", "--json"]
+    except Exception as exc:  # noqa: BLE001 - preflight must never raise
+        return _failed(f"doctor could not be prepared: {type(exc).__name__}: {exc}")
     try:
         done = subprocess.run(argv, env=env, capture_output=True, text=True, encoding="utf-8",
                               errors="replace", timeout=timeout_s, stdin=subprocess.DEVNULL)

@@ -5,7 +5,7 @@
 The spec is JSON written by the orchestrator:
   job_dir, worker, attempt, provider, model, repo_dir, base_sha, head_sha,
   rubric_dir, feedback (str|null), message_file (str|null; offline test hook,
-  its text is the whole message).
+  its text is the whole message), turn_timeout_s (float|null; passed to agent.run).
 Output: <job_dir>/out/<worker>.attempt<n>.json with worker, attempt, reply,
 error, stats, run_id, elapsed_s, openminion_version. Exit 0 when a reply was
 written, 1 when an error was written.
@@ -19,25 +19,60 @@ import re
 import subprocess
 import sys
 import time
-from importlib import metadata
 from pathlib import Path
 from typing import Any
 
-from hallmarked.findings import FindingsLog, scrub
+from hallmarked.findings import FindingsLog, openminion_version, scrub
 
 MARKER = ".hallmarked-prepared.json"
 SKILL_MESSAGE = ("Use the hallmarked-code-review skill to review the pull request in this snapshot. "
                  "Use the snapshot tools to read changed files and diffs. Reply with only the review JSON.")
 _CLI_TIMEOUT_S = 600
 _ERR_TAIL = 1500
+FEEDBACK_MAX = 4000
+_TRUNCATED = "\n[feedback truncated]"
+# Used when OpenMinion's setup catalog cannot be imported.
+_FALLBACK_CREDENTIAL_ENV = {
+    "openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "openrouter": "OPENROUTER_API_KEY",
+    "cerebras": "CEREBRAS_API_KEY", "groq": "GROQ_API_KEY", "cortensor-portal": "CORTENSOR_API_KEY",
+    "cortensor-router": "CORTENSOR_API_KEY", "minimax": "MINIMAX_API_KEY", "kimi": "MOONSHOT_API_KEY",
+    "zai": "ZAI_API_KEY", "zai-coding": "ZAI_API_KEY", "deepseek": "DEEPSEEK_API_KEY",
+    "qwen-dashscope": "DASHSCOPE_API_KEY", "gemini": "GEMINI_API_KEY", "xai": "XAI_API_KEY",
+    "mistral": "MISTRAL_API_KEY", "together": "TOGETHER_API_KEY",
+    "custom-openai-compatible": "OPENAI_COMPATIBLE_API_KEY",
+    "custom-anthropic-compatible": "ANTHROPIC_COMPATIBLE_API_KEY",
+}
 
 
 class WorkerSetupError(RuntimeError):
     pass
 
 
-def _cli() -> str:
+def openminion_cli() -> str:
     return os.path.join(os.path.dirname(sys.executable), "openminion")
+
+
+def _credential_envs() -> dict[str, str]:
+    """provider id -> credential env var name, from OpenMinion's setup catalog when importable."""
+    try:
+        from openminion.modules.llm.setup_catalog import list_setup_presets
+        found = {p.preset_id: p.credential_env for p in list_setup_presets() if p.credential_env}
+    except Exception:  # noqa: BLE001 - any import or catalog problem: use the static list
+        return dict(_FALLBACK_CREDENTIAL_ENV)
+    return found or dict(_FALLBACK_CREDENTIAL_ENV)
+
+
+def clean_env(home: Path, provider: str | None) -> dict[str, str]:
+    """Environment for an openminion subprocess: no inherited OPENMINION_* settings, OPENMINION_HOME
+    set to `home`, and no credential variable of any provider other than `provider`."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("OPENMINION_")}
+    creds = _credential_envs()
+    keep = creds.get(provider) if provider else None
+    for name in set(creds.values()):
+        if name != keep:
+            env.pop(name, None)
+    env["OPENMINION_HOME"] = str(home)
+    return env
 
 
 def _skill_name(text: str) -> str:
@@ -51,8 +86,8 @@ def _skill_name(text: str) -> str:
 
 def _run_cli(home: Path, log: FindingsLog, block: str, operation: str, provider: str, model: str,
              args: list[str]) -> str:
-    env = {**os.environ, "OPENMINION_HOME": str(home)}
-    argv = [_cli(), *args]
+    env = clean_env(home, provider)
+    argv = [openminion_cli(), *args]
     with log.call(block, operation, provider, model) as rec:
         try:
             done = subprocess.run(argv, env=env, capture_output=True, text=True,
@@ -87,8 +122,9 @@ def _read_marker(home: Path) -> dict:
 
 
 def prepare_home(home: Path, provider: str, model: str, rubric_dir: Path,
-                 log: FindingsLog | None = None) -> None:
+                 log: FindingsLog | None = None, max_steps: int | None = None) -> None:
     """Idempotent: config init, provider setup (not for echo) and skill ingest/admit, once per home.
+    With `max_steps`, runtime.agent_loop_max_steps in the home's agents.json is set to it.
 
     The marker records only real providers (echo runs no setup), so a home first prepared
     with echo can later be set up for a real provider; the reverse is refused.
@@ -111,6 +147,8 @@ def prepare_home(home: Path, provider: str, model: str, rubric_dir: Path,
         run("setup", "setup", ["setup", "--no-chat", "--provider", provider, "--model", model])
         marker = {**marker, "provider": provider, "model": model}
         _write_marker(home, marker)
+    if max_steps is not None:
+        _set_max_steps(home, max_steps)
     if marker.get("skill_sha256") == skill_sha and marker.get("skill_version_hash"):
         return
 
@@ -142,11 +180,23 @@ def _write_marker(home: Path, data: dict) -> None:
     (home / MARKER).write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
-def _openminion_version() -> str:
+def _set_max_steps(home: Path, max_steps: int) -> None:
+    if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
+        raise WorkerSetupError(f"max_steps must be a positive integer, got {max_steps!r}")
+    path = home / ".openminion" / "agents.json"
     try:
-        return metadata.version("openminion")
-    except metadata.PackageNotFoundError:
-        return "unknown"
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise WorkerSetupError(f"cannot read {path}: {type(exc).__name__}: {exc}") from exc
+    if not isinstance(cfg, dict) or not isinstance(cfg.setdefault("runtime", {}), dict):
+        raise WorkerSetupError(f"{path} has no runtime object")
+    cfg["runtime"]["agent_loop_max_steps"] = max_steps
+    system_runtime = (cfg.get("system") or {}).get("runtime") if isinstance(cfg.get("system"), dict) else None
+    if isinstance(system_runtime, dict):
+        system_runtime.pop("agent_loop_max_steps", None)  # system.runtime would override runtime
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _plain(obj: Any) -> Any:
@@ -166,9 +216,15 @@ def _write_out(path: Path, data: dict) -> None:
 
 
 def build_message(feedback: str | None, message_file: str | None) -> str:
+    """The turn's user message; revision feedback goes here (never into the instructions),
+    capped at FEEDBACK_MAX characters including the truncation marker."""
     if message_file:
         return Path(message_file).read_text(encoding="utf-8")
-    return SKILL_MESSAGE + (f"\n\n{feedback}" if feedback else "")
+    if not feedback:
+        return SKILL_MESSAGE
+    if len(feedback) > FEEDBACK_MAX:
+        feedback = feedback[:FEEDBACK_MAX - len(_TRUNCATED)] + _TRUNCATED
+    return f"{SKILL_MESSAGE}\n\n{feedback}"
 
 
 def run_spec(spec: dict, record: dict) -> None:
@@ -186,10 +242,9 @@ def run_spec(spec: dict, record: dict) -> None:
     from hallmarked.tools import build_agent_tools
 
     src = GitSnapshot(Path(spec["repo_dir"]), spec["base_sha"], spec["head_sha"])
-    skill_text = (Path(spec["rubric_dir"]) / "SKILL.md").read_text(encoding="utf-8")
-    feedback = spec.get("feedback")
-    instructions = skill_text + (f"\n\n## Feedback on your previous attempt\n\n{feedback}" if feedback else "")
-    message = build_message(feedback, spec.get("message_file"))
+    instructions = (Path(spec["rubric_dir"]) / "SKILL.md").read_text(encoding="utf-8")
+    message = build_message(spec.get("feedback"), spec.get("message_file"))
+    turn_timeout = spec.get("turn_timeout_s")
     session_id = f"{job_dir.name}-{worker}"
 
     with log.call("agent", "construct", provider, model):
@@ -197,7 +252,7 @@ def run_spec(spec: dict, record: dict) -> None:
         agent = Agent(instructions=instructions, tools=build_agent_tools(src), session_id=session_id)
     try:
         with log.call("agent", "run", provider, model) as rec:
-            result = agent.run(message, session_id=session_id)
+            result = agent.run(message, session_id=session_id, timeout_seconds=turn_timeout)
             rec["run_id"] = getattr(result, "run_id", None)
             record["reply"] = result.text if isinstance(result.text, str) else str(result.text)
             record["run_id"] = None if getattr(result, "run_id", None) is None else str(result.run_id)
@@ -213,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.perf_counter()
     record: dict[str, Any] = {"worker": None, "attempt": None, "reply": None, "error": None,
                               "stats": {}, "run_id": None, "elapsed_s": 0.0,
-                              "openminion_version": _openminion_version()}
+                              "openminion_version": openminion_version()}
     out_path: Path | None = None
     spec: dict = {}
     try:
@@ -224,6 +279,10 @@ def main(argv: list[str] | None = None) -> int:
         out_path = Path(spec["job_dir"]) / "out" / f"{spec['worker']}.attempt{int(spec['attempt'])}.json"
         if spec.get("message_file") and spec["provider"] != "echo":
             raise WorkerSetupError("message_file is an offline test hook and is only honoured for provider 'echo'")
+        home = Path(spec["job_dir"]) / "homes" / spec["worker"]
+        cleaned = clean_env(home, spec["provider"])
+        os.environ.clear()  # the in-process Agent reads os.environ
+        os.environ.update(cleaned)
         run_spec(spec, record)
     except BaseException as exc:  # noqa: BLE001 - a traceback must never be the only output
         record["reply"] = None
