@@ -11,7 +11,33 @@ import yaml
 from hallmarked.models import parse_review
 
 CANARY_KINDS = ("worker", "clean", "judge")
-FIXTURE_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "canary"
+_SOURCE_FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "canary"
+# A source checkout keeps the fixtures at the repo root; an installed wheel ships them in the package.
+FIXTURE_DIR = _SOURCE_FIXTURES if _SOURCE_FIXTURES.is_dir() else Path(__file__).resolve().parent / "_fixtures" / "canary"
+
+# What verify trusts: the canary repos are built deterministically, so their SHAs and the planted
+# ranges are fixed. A bundle's own job.json "canary_plan" must equal the entry for its kind.
+CANARY_BASE_SHA = "a4dec39526c89a354ced8dc56505fabe3c4996d7"
+CANARY_WORKER_HEAD_SHA = "3accc96e14896ed1f02d39d49cff3500b5d89e5d"
+CANARY_CLEAN_HEAD_SHA = "ca41f1a46386fa2b5899adad261c7a8d634f1339"
+PLANTED_RANGES = ({"file": "inventory.py", "line_start": 42, "line_end": 42},
+                  {"file": "inventory.py", "line_start": 46, "line_end": 46})
+# The judge canary's canned review quotes the worker head; no ranges are planted for clean or judge.
+KNOWN_PLANS: dict[str, dict] = {
+    "worker": {"base_sha": CANARY_BASE_SHA, "head_sha": CANARY_WORKER_HEAD_SHA,
+               "planted": [dict(r) for r in PLANTED_RANGES]},
+    "clean": {"base_sha": CANARY_BASE_SHA, "head_sha": CANARY_CLEAN_HEAD_SHA, "planted": []},
+    "judge": {"base_sha": CANARY_BASE_SHA, "head_sha": CANARY_WORKER_HEAD_SHA, "planted": []},
+}
+
+
+def plan_record(kind: str, base_sha: str, head_sha: str, fixtures: Path | None = None) -> dict:
+    """The canary_plan recorded in job.json, copied from the fixtures when the job is created."""
+    planted = []
+    if kind == "worker":
+        planted = [{k: p[k] for k in ("file", "line_start", "line_end")}
+                   for p in load_plan(fixtures if fixtures is not None else FIXTURE_DIR)["planted"]]
+    return {"base_sha": base_sha, "head_sha": head_sha, "planted": planted}
 UPHELD_OUTCOMES = frozenset({"upheld_by_judges", "upheld_by_human"})
 
 
@@ -55,14 +81,10 @@ def _finding_range(root: Path, writer: str, attempt: int, index: int) -> tuple[s
     return f.file, start, end
 
 
-def _planted(fixtures: Path) -> list[dict]:
-    return [p for p in load_plan(fixtures)["planted"]]
-
-
-def score_worker_canary(bundle_root: Path, fixtures: Path = FIXTURE_DIR) -> dict:
+def score_worker_canary(bundle_root: Path, planted: list[dict]) -> dict:
     """Per worker: planted bugs found (an upheld finding overlapping the planted range), the share
     of planted bugs found, and false positives (upheld findings that overlap no planted range)."""
-    root, planted = Path(bundle_root), _planted(fixtures)
+    root = Path(bundle_root)
     attempts = _final_attempts(root)
     found: dict[str, set[int]] = {w: set() for w in attempts}
     false_pos: dict[str, int] = {w: 0 for w in attempts}
@@ -118,9 +140,13 @@ def score_judge_canary(bundle_root: Path) -> dict:
                        for j, n in sorted(judged.items())}}
 
 
-def score_canary(kind: str, bundle_root: Path, fixtures: Path = FIXTURE_DIR) -> dict:
+def score_canary(kind: str, bundle_root: Path, planted: list[dict] | None = None) -> dict:
+    """`planted` is the bundle's own canary_plan["planted"] (worker canary only); without it the
+    fixtures' plan is read."""
     if kind == "worker":
-        return score_worker_canary(bundle_root, fixtures)
+        if planted is None:
+            planted = plan_record("worker", "", "")["planted"]
+        return score_worker_canary(bundle_root, planted)
     if kind == "clean":
         return score_clean_canary(bundle_root)
     if kind == "judge":

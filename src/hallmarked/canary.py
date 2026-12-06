@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from hallmarked.bundle import BundleWriter
-from hallmarked.canary_score import (CANARY_KINDS, FIXTURE_DIR, UPHELD_OUTCOMES, load_plan, score_canary,  # noqa: F401
+from hallmarked.canary_score import (CANARY_KINDS, FIXTURE_DIR, UPHELD_OUTCOMES, load_plan, plan_record, score_canary,  # noqa: F401
                                      score_clean_canary, score_judge_canary, score_worker_canary)
 from hallmarked.orchestrator import Budgets, JobResult, run_job
 from hallmarked.roster import Roster
@@ -89,16 +89,17 @@ def _run(kind: str, work: Path, roster: Roster, rubric_dir: Path, budgets: Budge
     snap = GitSnapshot(repo, base, head)
     target = {"repo": f"hallmarked-canary-{kind}", "base": base, "head": head,
               "base_sha": snap.base_sha, "head_sha": snap.head_sha}
+    plan = plan_record(kind, snap.base_sha, snap.head_sha, fixtures)
     scores: list[dict] = []
 
     def add_scores(writer: BundleWriter, status: str) -> None:
         if status in COMPLETED:
-            scores.append(score_canary(kind, writer.root, fixtures))
+            scores.append(score_canary(kind, writer.root, plan["planted"]))
             writer.add_json("canary.json", scores[0], kind="canary")
 
     result = run_job(work, snap, roster, rubric_dir, budgets, allow_echo=allow_echo, private_key=private_key,
                      message_files=message_files, worker_cmd=worker_cmd, target=target,
-                     job_extra={"canary": kind}, canned_reviews=canned, before_close=add_scores)
+                     job_extra={"canary": kind}, canary_plan=plan, canned_reviews=canned, before_close=add_scores)
     return result, (scores[0] if scores else None)
 
 

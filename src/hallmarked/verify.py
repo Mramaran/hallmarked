@@ -20,7 +20,7 @@ from pydantic import BaseModel
 
 from hallmarked.bundle import BundleSnapshot
 from hallmarked.canon import canonical_json, sha256_file, sha256_hex
-from hallmarked.canary_score import CANARY_KINDS, score_canary
+from hallmarked.canary_score import CANARY_KINDS, KNOWN_PLANS, score_canary
 from hallmarked.checks import SUPPORTED_CHECKS_VERSIONS, check_review
 from hallmarked.judging import (HUMAN_DECISIONS, SUPPORTED_JUDGING_VERSIONS, VERDICT_KEY,
                                 JudgeCall, JudgedFinding, ReviewRecord, apply_human_decision,
@@ -562,6 +562,19 @@ class _Judging:
             self.fail("job.json", "canned_reviews is true but canary is not 'judge'")
         if kind == "judge" and not canned:
             self.fail("job.json", "canary is 'judge' but canned_reviews is not true")
+        plan = job.get("canary_plan")
+        if kind not in CANARY_KINDS:
+            if "canary_plan" in job:
+                self.fail("job.json", "canary_plan present without a valid canary marker")
+            return
+        known = KNOWN_PLANS[kind]
+        if canonical_json(plan) != canonical_json(known):
+            self.fail("job.json", f"canary_plan {_short(plan)} is not the known plan for a {kind} canary")
+            return
+        target = job.get("target")
+        if not isinstance(target, dict) or (target.get("base_sha"), target.get("head_sha")) != (
+                plan["base_sha"], plan["head_sha"]):
+            self.fail("job.json", "target base_sha/head_sha differ from canary_plan")
 
     def check_canary(self) -> None:
         """canary.json exists exactly when job.json has a canary marker, and equals the score
@@ -585,7 +598,7 @@ class _Judging:
             return
         recorded = self.read("canary.json")
         try:
-            expected = score_canary(kind, self.ctx.root)
+            expected = score_canary(kind, self.ctx.root, self.job["canary_plan"]["planted"])
         except Exception as e:
             self.fail("canary.json", f"score could not be re-derived: {_exc(e)}")
             return

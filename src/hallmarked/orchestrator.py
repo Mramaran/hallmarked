@@ -524,7 +524,7 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
             message_files: dict[str, list[Path]] | None = None,
             worker_cmd: list[str] | None = None, target: dict | None = None,
             decide_fn: Callable[[dict], str | None] | None = None,
-            job_extra: dict | None = None, canned_reviews: dict[str, str] | None = None,
+            job_extra: dict | None = None, canary_plan: dict | None = None, canned_reviews: dict[str, str] | None = None,
             before_close: Callable[[BundleWriter, str], None] | None = None) -> JobResult:
     """`job_extra` adds keys to job.json (e.g. {"canary": "worker"}); it cannot replace the core keys.
     `canned_reviews` (worker id -> review text for every roster worker) replaces the reviewer
@@ -542,6 +542,8 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
                offline=verdict.offline)
     job.before_close = before_close
     extra = dict(job_extra or {})
+    if canary_plan is not None and "canary" not in extra:
+        raise ValueError("canary_plan requires job_extra canary")
     if canned_reviews is not None and extra.get("canary") != "judge":
         raise ValueError("canned_reviews is only allowed for the judge canary (job_extra canary='judge')")
     if canned_reviews is not None and {w.id for w in roster.workers} != set(canned_reviews):
@@ -570,7 +572,10 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
         "offline": verdict.offline,
         "reduced": verdict.reduced,
         "canned_reviews": canned_reviews is not None,
+        **({"canary_plan": canary_plan} if canary_plan is not None else {}),
     }
+    if "canary_plan" in extra:
+        raise ValueError("job_extra may not set core job.json keys: canary_plan (pass canary_plan=)")
     clash = sorted(set(extra) & set(core))
     if clash:
         raise ValueError(f"job_extra may not set core job.json keys: {', '.join(clash)}")

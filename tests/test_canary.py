@@ -316,3 +316,94 @@ def test_canary_repo_build_ignores_ambient_git_env(tmp_path, monkeypatch):
     _, base, head = build_canary_repo(tmp_path / "w", "worker")
     assert (base, head) == (BASE_SHA, WORKER_HEAD_SHA)
     assert not (other / "nonexistent").exists()
+
+
+# -- ruling R7: verify uses the bundle's own canary plan -----------------------------------------
+PLANTED = [{"file": "inventory.py", "line_start": 42, "line_end": 42},
+           {"file": "inventory.py", "line_start": 46, "line_end": 46}]
+
+
+@pytest.fixture
+def fast_worker_canary(tmp_path, monkeypatch):
+    monkeypatch.setattr("hallmarked.orchestrator._Job._spawn", _fake_spawn)
+    monkeypatch.setattr("hallmarked.orchestrator.prepare_home", lambda *a, **k: None)
+    monkeypatch.setattr("hallmarked.orchestrator.preflight",
+                        lambda home, **k: {"ok": True, "summary": {}, "failed_checks": []})
+    priv, pub = generate_keypair()
+    files = {"w1": [write(tmp_path / "w1.json", FOUND_BOTH)], "w2": [write(tmp_path / "w2.json", MISSES)]}
+    for j in ("j1", "j2"):
+        files[f"{j}.w1.attempt1.chunk0"] = [write(tmp_path / f"{j}.v", verdict_json("uphold", 2))]
+    res, scores = run_worker_canary(tmp_path / "job", roster(), RUBRIC_DIR, Budgets(), allow_echo=True,
+                                    private_key=priv, message_files=files)
+    assert res.status == "accepted"
+    return res.bundle_root, pub, priv
+
+
+def test_canary_plan_is_recorded_in_job_json(fast_worker_canary):
+    root = fast_worker_canary[0]
+    assert read(root, "job.json")["canary_plan"] == {"base_sha": BASE_SHA, "head_sha": WORKER_HEAD_SHA,
+                                                     "planted": PLANTED}
+
+
+def test_judge_canary_plan_is_recorded_in_job_json(fast_canary):
+    assert read(fast_canary[0], "job.json")["canary_plan"] == {"base_sha": BASE_SHA,
+                                                               "head_sha": WORKER_HEAD_SHA, "planted": []}
+
+
+def test_verify_worker_canary_needs_no_fixture_files(fast_worker_canary, monkeypatch):
+    root, pub, _ = fast_worker_canary
+    monkeypatch.setattr("hallmarked.canary_score.FIXTURE_DIR", Path("/nonexistent/fixtures"))
+
+    def boom(*a, **k):
+        raise AssertionError("verify must not read fixtures")
+    monkeypatch.setattr("hallmarked.canary_score.load_plan", boom)
+    report = verify_bundle(root, pub)
+    assert report.ok, report.failures
+
+
+def test_verify_rejects_edited_planted_ranges(fast_worker_canary):
+    root, pub, priv = fast_worker_canary
+    plan = jbytes(root, "job.json")["canary_plan"]
+    plan["planted"] = [{"file": "inventory.py", "line_start": 1, "line_end": 1}]
+    edit_job(root, priv, canary_plan=plan)
+    report, stages = failed_stages(root, pub)
+    assert not report.ok and ("judging", "job.json") in stages
+
+
+def test_verify_rejects_missing_or_malformed_plan(fast_worker_canary):
+    root, pub, priv = fast_worker_canary
+    for bad in (None, "x", {"base_sha": BASE_SHA}):
+        edit_job(root, priv, canary_plan=bad)
+        report, stages = failed_stages(root, pub)
+        assert not report.ok and ("judging", "job.json") in stages
+
+
+def test_verify_rejects_target_sha_that_differs_from_plan(fast_worker_canary):
+    root, pub, priv = fast_worker_canary
+    target = jbytes(root, "job.json")["target"]
+    target["head_sha"] = CLEAN_HEAD_SHA
+    edit_job(root, priv, target=target)
+    report, stages = failed_stages(root, pub)
+    assert not report.ok and ("judging", "job.json") in stages
+
+
+def test_verify_rejects_plan_for_wrong_kind(fast_canary):
+    root, pub, priv, _ = fast_canary
+    edit_job(root, priv, canary_plan={"base_sha": BASE_SHA, "head_sha": CLEAN_HEAD_SHA, "planted": []})
+    report, stages = failed_stages(root, pub)
+    assert not report.ok and ("judging", "job.json") in stages
+
+
+def test_canary_plan_without_canary_marker_is_rejected(fast_canary):
+    root, pub, priv, _ = fast_canary
+    edit_job(root, priv, canary=None, canned_reviews=False)
+    reseal(root, priv, {"canary.json": None})
+    report, stages = failed_stages(root, pub)
+    assert not report.ok and ("judging", "job.json") in stages
+
+
+def test_wheel_ships_canary_fixtures():
+    import tomllib
+    cfg = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())
+    wheel = cfg["tool"]["hatch"]["build"]["targets"]["wheel"]
+    assert wheel["force-include"]["fixtures/canary"] == "hallmarked/_fixtures/canary"

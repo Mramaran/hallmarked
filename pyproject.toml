@@ -25,6 +25,9 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/hallmarked"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"fixtures/canary" = "hallmarked/_fixtures/canary"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests"]
