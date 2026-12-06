@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from hallmarked.models import Finding, validation_text
+from hallmarked.models import Finding, FindingStatus, Review, ReviewCheck, validation_text
 from hallmarked.roster import WorkerSpec, normalise_model
 
 JUDGING_VERSION = "1"
@@ -215,3 +216,175 @@ def decide(severity: str, first: str | None, second: str | None,
     if critical:
         return "disputed", REASON_CRITICAL
     return _OUTCOME[c], REASON_SECOND_SETTLES
+
+
+# -- judging plan: pure steps shared by the orchestrator and verify ---------------------------
+
+HUMAN_DECISIONS = {"uphold": "upheld_by_human", "reject": "rejected_by_human"}
+JUDGED_STATUSES = (FindingStatus.upheld, FindingStatus.misplaced)
+
+
+@dataclass(frozen=True)
+class ReviewRecord:
+    """One recorded (sealed and checked) review: the input of the judging phase."""
+    worker: str
+    model: str
+    attempt: int
+    review: Review | None
+    check: ReviewCheck
+
+
+@dataclass
+class JudgedFinding:
+    writer: str
+    writer_model: str
+    attempt: int
+    index: int
+    severity: str
+    mechanical_status: str
+    finding: Finding
+    judges: list[str]
+    votes: list[str | None]
+    second_judge: str | None = None
+    second_vote: str | None = None
+    outcome: str = "disputed"
+    reason: str = ""
+    decision: str | None = None
+
+    def to_json(self) -> dict:
+        return {"writer": self.writer, "writer_model": self.writer_model, "attempt": self.attempt,
+                "index": self.index, "severity": self.severity,
+                "mechanical_status": self.mechanical_status, "judges": list(self.judges),
+                "votes": list(self.votes),
+                "second_opinion": None if self.second_judge is None else {
+                    "judge": self.second_judge, "vote": self.second_vote},
+                "outcome": self.outcome, "reason": self.reason, "decision": self.decision}
+
+
+@dataclass(frozen=True)
+class JudgeCall:
+    judge: WorkerSpec
+    name: str  # replies/<name>.json, verdicts/<name>.json, out/<name>.json
+    writer: str
+    attempt: int
+    indexes: list[int]
+    message: str
+    second: bool
+
+
+@dataclass
+class JudgingPlan:
+    judged: list[JudgedFinding]
+    pairs: dict[tuple[str, int], tuple[WorkerSpec, WorkerSpec] | None]
+    first_calls: list[JudgeCall]
+    second_calls: list[JudgeCall] = field(default_factory=list)
+
+
+def call_name(judge_id: str, writer: str, attempt: int, second: bool, chunk: int) -> str:
+    return f"{judge_id}.{writer}.attempt{attempt}{'.second' if second else ''}.chunk{chunk}"
+
+
+def _calls_for(judge: WorkerSpec, writer: str, attempt: int, items: list[tuple[int, Finding]],
+               questions: list[str], second: bool) -> list[JudgeCall]:
+    return [JudgeCall(judge=judge, name=call_name(judge.id, writer, attempt, second, k), writer=writer,
+                      attempt=attempt, indexes=[i for i, _ in chunk], message=judge_message(chunk, questions),
+                      second=second)
+            for k, chunk in enumerate(chunk_findings(items, questions))]
+
+
+def plan_first_round(reviews: list[ReviewRecord], judges: list[WorkerSpec], questions: list[str],
+                     allow_same_provider: bool) -> JudgingPlan:
+    """Every upheld/misplaced finding of a schema-valid review becomes a JudgedFinding; each
+    review with judged findings gets a judge pair (or none) and its first-round calls."""
+    judged: list[JudgedFinding] = []
+    pairs: dict[tuple[str, int], tuple[WorkerSpec, WorkerSpec] | None] = {}
+    calls: list[JudgeCall] = []
+    for rec in reviews:
+        if rec.review is None or not rec.check.schema_valid:
+            continue
+        items = [(fc.index, rec.review.findings[fc.index]) for fc in rec.check.findings
+                 if fc.status in JUDGED_STATUSES]
+        if not items:
+            continue
+        pair = assign_judges(rec.model, list(judges), allow_same_provider=allow_same_provider)
+        pairs[(rec.worker, rec.attempt)] = pair
+        status = {fc.index: fc.status.value for fc in rec.check.findings}
+        for i, f in items:
+            judged.append(JudgedFinding(
+                writer=rec.worker, writer_model=rec.model, attempt=rec.attempt, index=i,
+                severity=f.severity.value, mechanical_status=status[i], finding=f,
+                judges=[j.id for j in pair] if pair else [], votes=[]))
+        if pair is not None:
+            for j in pair:
+                calls += _calls_for(j, rec.worker, rec.attempt, items, questions, False)
+    return JudgingPlan(judged=judged, pairs=pairs, first_calls=calls)
+
+
+def call_votes(call: JudgeCall, verdict_text: str, n_questions: int) -> tuple[dict[int, str | None], str | None]:
+    """Votes of one call from its sealed verdict text: None for every index the verdict does not
+    validly cover. Also returns parse_verdict's error text."""
+    parsed, parse_error = parse_verdict(verdict_text, call.indexes, n_questions)
+    return {i: (parsed[i].overall if i in parsed else None) for i in call.indexes}, parse_error
+
+
+def call_info(call: JudgeCall, error: str | None, parse_error: str | None) -> dict:
+    return {"name": call.name, "judge": call.judge.id, "writer": call.writer, "attempt": call.attempt,
+            "indexes": list(call.indexes), "second_opinion": call.second, "error": error,
+            "parse_error": parse_error}
+
+
+def _vote(plan: JudgingPlan, results: dict[str, dict[int, str | None]], judge_id: str,
+          jf: JudgedFinding, second: bool) -> str | None:
+    for call in (*plan.first_calls, *plan.second_calls):
+        if ((call.judge.id, call.writer, call.attempt, call.second) == (judge_id, jf.writer, jf.attempt, second)
+                and jf.index in call.indexes):
+            return results.get(call.name, {}).get(jf.index)
+    return None
+
+
+def plan_second_round(plan: JudgingPlan, pool: list[WorkerSpec], results: dict[str, dict[int, str | None]],
+                      questions: list[str]) -> list[JudgeCall]:
+    """Records the first-round votes; findings without a pair or without an eligible second
+    opinion become disputed; returns (and stores in plan) the second-opinion calls."""
+    second_items: dict[tuple[str, int], list[tuple[int, Finding]]] = {}
+    seconds: dict[tuple[str, int], WorkerSpec] = {}
+    for jf in plan.judged:
+        key = (jf.writer, jf.attempt)
+        pair = plan.pairs[key]
+        if pair is None:
+            jf.outcome, jf.reason = "disputed", REASON_NO_PAIR
+            continue
+        jf.votes = [_vote(plan, results, j.id, jf, False) for j in pair]
+        if not needs_second_opinion(jf.severity, *jf.votes):
+            continue
+        second = pick_second_opinion(jf.writer_model, pair, pool)
+        if second is None:
+            jf.outcome, jf.reason = "disputed", REASON_NO_SECOND
+            continue
+        jf.second_judge = second.id
+        seconds[key] = second
+        second_items.setdefault(key, []).append((jf.index, jf.finding))
+    calls: list[JudgeCall] = []
+    for (writer, attempt), items in second_items.items():
+        calls += _calls_for(seconds[(writer, attempt)], writer, attempt, items, questions, True)
+    plan.second_calls = calls
+    return calls
+
+
+def settle(plan: JudgingPlan, results: dict[str, dict[int, str | None]]) -> None:
+    """Second-opinion votes and decide() for every finding not already disputed for want of a
+    pair or second opinion. The human gate comes after this."""
+    for jf in plan.judged:
+        if jf.reason:
+            continue
+        if jf.second_judge is not None:
+            jf.second_vote = _vote(plan, results, jf.second_judge, jf, True)
+        jf.outcome, jf.reason = decide(jf.severity, jf.votes[0], jf.votes[1], jf.second_vote)
+
+
+def apply_human_decision(jf: JudgedFinding, answer: object) -> bool:
+    """Settle a disputed finding with a typed decision; False (unchanged) for anything else."""
+    if jf.outcome != "disputed" or not isinstance(answer, str) or answer not in HUMAN_DECISIONS:
+        return False
+    jf.decision, jf.outcome = answer, HUMAN_DECISIONS[answer]
+    return True

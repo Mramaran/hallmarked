@@ -29,12 +29,11 @@ from typing import Any, Callable
 from hallmarked.bundle import BundleWriter
 from hallmarked.checks import CHECKS_VERSION, check_review
 from hallmarked.findings import FindingsLog, openminion_version, scrub
-from hallmarked.judging import (JUDGING_VERSION, REASON_NO_PAIR, REASON_NO_SECOND, VERDICT_KEY,
-                                assign_judges, chunk_findings, decide, judge_message,
-                                needs_second_opinion, parse_verdict, pick_second_opinion)
-from hallmarked.merge import (UPHELD, MergedInput, job_status, merge_findings, render_final_review,
-                              review_accepted)
-from hallmarked.models import Finding, FindingStatus, Review, ReviewCheck, parse_review
+from hallmarked.judging import (HUMAN_DECISIONS, JUDGING_VERSION, VERDICT_KEY, JudgeCall,
+                                JudgedFinding, ReviewRecord, apply_human_decision, call_info,
+                                call_votes, plan_first_round, plan_second_round, settle)
+from hallmarked.merge import assemble_final, job_status
+from hallmarked.models import ReviewCheck, parse_review
 from hallmarked.reply import extract_json_text, extract_review_text, record_judge_reply, record_reply
 from hallmarked.roster import Roster, WorkerSpec, check_roster, preflight
 from hallmarked.rubric import load_rubric, rubric_hash
@@ -43,8 +42,6 @@ from hallmarked.worker import clean_env, home_for, prepare_home
 
 ORCHESTRATOR_LOG = "orchestrator"
 JUDGE_SKILL_SUBDIR = "judge"
-HUMAN_DECISIONS = {"uphold": "upheld_by_human", "reject": "rejected_by_human"}
-_JUDGED_STATUSES = (FindingStatus.upheld, FindingStatus.misplaced)
 PREPARE_THREADS = 4
 _POLL_S = 0.1
 _ERR_MAX = 1000
@@ -100,52 +97,7 @@ class _Run:
     name: str  # output, spec and log file stem
 
 
-@dataclass(frozen=True)
-class ReviewRecord:
-    """One recorded (sealed and checked) review: the input of the judging phase."""
-    worker: str
-    model: str
-    attempt: int
-    review: Review | None
-    check: ReviewCheck
-
-
-@dataclass
-class JudgedFinding:
-    writer: str
-    writer_model: str
-    attempt: int
-    index: int
-    severity: str
-    mechanical_status: str
-    finding: Finding
-    judges: list[str]
-    votes: list[str | None]
-    second_judge: str | None = None
-    second_vote: str | None = None
-    outcome: str = "disputed"
-    reason: str = ""
-    decision: str | None = None
-
-    def to_json(self) -> dict:
-        return {"writer": self.writer, "writer_model": self.writer_model, "attempt": self.attempt,
-                "index": self.index, "severity": self.severity,
-                "mechanical_status": self.mechanical_status, "judges": list(self.judges),
-                "votes": list(self.votes),
-                "second_opinion": None if self.second_judge is None else {
-                    "judge": self.second_judge, "vote": self.second_vote},
-                "outcome": self.outcome, "reason": self.reason, "decision": self.decision}
-
-
-@dataclass(frozen=True)
-class _JudgeCall:
-    judge: WorkerSpec
-    name: str  # replies/<name>.json, verdicts/<name>.json, out/<name>.json
-    writer: str
-    attempt: int
-    indexes: list[int]
-    message: str
-    second: bool
+_JudgeCall = JudgeCall  # name kept for existing callers
 
 
 @dataclass
@@ -439,12 +391,8 @@ class _Job:
         finding: a failed judge never counts as a pass."""
         text = extract_json_text(reply, VERDICT_KEY) if reply else ""
         record_judge_reply(writer, call.name, reply, text, error=error)
-        parsed, parse_error = parse_verdict(text, call.indexes, len(self.rubric.judge_questions))
-        votes = {i: (parsed[i].overall if i in parsed else None) for i in call.indexes}
-        info = {"name": call.name, "judge": call.judge.id, "writer": call.writer, "attempt": call.attempt,
-                "indexes": list(call.indexes), "second_opinion": call.second, "error": error,
-                "parse_error": parse_error}
-        return votes, info
+        votes, parse_error = call_votes(call, text, len(self.rubric.judge_questions))
+        return votes, call_info(call, error, parse_error)
 
     def _run_judge_calls(self, writer: BundleWriter, calls: list[_JudgeCall],
                          results: dict[str, dict[int, str | None]], infos: list[dict]) -> str | None:
@@ -501,91 +449,25 @@ class _Job:
                 run.log_fh.close()
         return stopped_by
 
-    def _calls_for(self, judge: WorkerSpec, rec: ReviewRecord, items: list[tuple[int, Finding]],
-                   second: bool) -> list[_JudgeCall]:
-        questions = self.rubric.judge_questions
-        tag = ".second" if second else ""
-        return [_JudgeCall(judge=judge, name=f"{judge.id}.{rec.worker}.attempt{rec.attempt}{tag}.chunk{k}",
-                           writer=rec.worker, attempt=rec.attempt, indexes=[i for i, _ in chunk],
-                           message=judge_message(chunk, questions), second=second)
-                for k, chunk in enumerate(chunk_findings(items, questions))]
-
     def judge(self, writer: BundleWriter, reviews: list[ReviewRecord],
               decide_fn: Callable[[dict], str | None] | None = None) -> JudgingResult:
         """Judge every upheld/misplaced finding of `reviews` (already sealed and checked in
         `writer`), apply the human gate and write judging.json. On a budget stop nothing after
         the stopped round is written and JudgingResult.stopped_by is set."""
-        judges = list(self.roster.judges)
-        pool = judges + list(self.roster.workers)
-        judged: list[JudgedFinding] = []
-        pairs: dict[tuple[str, int], tuple[WorkerSpec, WorkerSpec] | None] = {}
-        first_calls: list[_JudgeCall] = []
-        for rec in reviews:
-            if rec.review is None or not rec.check.schema_valid:
-                continue
-            items = [(fc.index, rec.review.findings[fc.index]) for fc in rec.check.findings
-                     if fc.status in _JUDGED_STATUSES]
-            if not items:
-                continue
-            pair = assign_judges(rec.model, judges, allow_same_provider=self.offline)
-            pairs[(rec.worker, rec.attempt)] = pair
-            status = {fc.index: fc.status.value for fc in rec.check.findings}
-            for i, f in items:
-                judged.append(JudgedFinding(
-                    writer=rec.worker, writer_model=rec.model, attempt=rec.attempt, index=i,
-                    severity=f.severity.value, mechanical_status=status[i], finding=f,
-                    judges=[j.id for j in pair] if pair else [], votes=[]))
-            if pair is not None:
-                for j in pair:
-                    first_calls += self._calls_for(j, rec, items, second=False)
-
+        questions = self.rubric.judge_questions
+        plan = plan_first_round(reviews, self.roster.judges, questions, self.offline)
+        judged = plan.judged
         results: dict[str, dict[int, str | None]] = {}
         infos: list[dict] = []
-        stopped = self._run_judge_calls(writer, first_calls, results, infos)
+        stopped = self._run_judge_calls(writer, plan.first_calls, results, infos)
         if stopped is not None:
             return JudgingResult(findings=judged, calls=infos, stopped_by=stopped)
-
-        second_calls: list[_JudgeCall] = []
-
-        def vote(judge_id: str, jf: JudgedFinding, second: bool) -> str | None:
-            for call in (*first_calls, *second_calls):
-                if ((call.judge.id, call.writer, call.attempt, call.second) == (judge_id, jf.writer, jf.attempt, second)
-                        and jf.index in call.indexes):
-                    return results.get(call.name, {}).get(jf.index)
-            return None
-
-
-        recs = {(r.worker, r.attempt): r for r in reviews}
-        second_items: dict[tuple[str, int], list[tuple[int, Finding]]] = {}
-        seconds: dict[tuple[str, int], WorkerSpec] = {}
-        for jf in judged:
-            key = (jf.writer, jf.attempt)
-            pair = pairs[key]
-            if pair is None:
-                jf.outcome, jf.reason = "disputed", REASON_NO_PAIR
-                continue
-            jf.votes = [vote(j.id, jf, False) for j in pair]
-            if not needs_second_opinion(jf.severity, *jf.votes):
-                continue
-            second = pick_second_opinion(jf.writer_model, pair, pool)
-            if second is None:
-                jf.outcome, jf.reason = "disputed", REASON_NO_SECOND
-                continue
-            jf.second_judge = second.id
-            seconds[key] = second
-            second_items.setdefault(key, []).append((jf.index, jf.finding))
-        for key, items in second_items.items():
-            second_calls += self._calls_for(seconds[key], recs[key], items, second=True)
+        second_calls = plan_second_round(plan, list(self.roster.judges) + list(self.roster.workers),
+                                         results, questions)
         stopped = self._run_judge_calls(writer, second_calls, results, infos)
         if stopped is not None:
             return JudgingResult(findings=judged, calls=infos, stopped_by=stopped)
-
-        for jf in judged:
-            if jf.reason:  # no pair / no second opinion: already disputed
-                continue
-            if jf.second_judge is not None:
-                jf.second_vote = vote(jf.second_judge, jf, True)
-            jf.outcome, jf.reason = decide(jf.severity, jf.votes[0], jf.votes[1], jf.second_vote)
+        settle(plan, results)
 
         for jf in judged:
             if jf.outcome != "disputed" or decide_fn is None:
@@ -599,12 +481,12 @@ class _Job:
                 with self.log.call("judging", "human gate", "human", "human") as rec:
                     rec["message"] = scrub(f"decide_fn failed: {type(exc).__name__}: {exc}")[:_ERR_MAX]
                 answer = None
-            if answer not in HUMAN_DECISIONS:
+            if not isinstance(answer, str) or answer not in HUMAN_DECISIONS:
                 continue
             writer.add_json(f"decisions/{jf.writer}.attempt{jf.attempt}.f{jf.index}.json",
                             {"decision": answer, "by": "human", "finding": jf.finding.model_dump(mode="json")},
                             kind="human_decision")
-            jf.decision, jf.outcome = answer, HUMAN_DECISIONS[answer]
+            apply_human_decision(jf, answer)
 
         infos.sort(key=lambda c: c["name"])
         writer.add_json("judging.json", {"judging_version": JUDGING_VERSION,
@@ -616,29 +498,7 @@ class _Job:
     def final_review(self, writer: BundleWriter, reviews: list[ReviewRecord],
                      judged: list[JudgedFinding], job_id: str) -> tuple[list[str], bool]:
         """Write final_review.json/.md; returns (accepted review names, any review accepted)."""
-        outcome = {(jf.writer, jf.attempt, jf.index): jf.outcome for jf in judged}
-        items: list[MergedInput] = []
-        for rec in reviews:  # roster order
-            if rec.review is None:
-                continue
-            for fc in rec.check.findings:
-                o = outcome.get((rec.worker, rec.attempt, fc.index))
-                if o is None:
-                    continue
-                f = rec.review.findings[fc.index]
-                rng = ((fc.corrected_line_start, fc.corrected_line_end)
-                       if fc.corrected_line_start is not None and fc.corrected_line_end is not None
-                       else (f.line_start, f.line_end))
-                items.append(MergedInput(rec.worker, rec.attempt, fc.index, f, rng, o))
-        accepted: list[str] = []
-        for rec in reviews:
-            if rec.review is None or not rec.check.schema_valid:
-                continue
-            own = [outcome.get((rec.worker, rec.attempt, i)) for i in range(len(rec.review.findings))]
-            others = any(o in UPHELD for (w, _, _), o in outcome.items() if w != rec.worker)
-            if review_accepted(rec.review, own, others, fabricated=rec.check.fabricated):
-                accepted.append(f"{rec.worker}.attempt{rec.attempt}")
-        data, text = render_final_review(merge_findings(items), {
+        data, text, accepted = assemble_final(reviews, judged, {
             "id": job_id, "base_sha": self.snapshot.base_sha, "head_sha": self.snapshot.head_sha,
             "rubric": self.rubric.name})
         writer.add_json("final_review.json", data, kind="final_review")

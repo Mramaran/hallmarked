@@ -126,3 +126,33 @@ def render_final_review(merged: Sequence[MergedFinding], job_meta: dict) -> tupl
         lines += [f"## {n}. {m.file}:{m.line_start}-{m.line_end} [{m.severity}]", "",
                   m.claim, "", f"found by: {', '.join(m.found_by)}", ""]
     return data, "\n".join(lines)
+
+
+def assemble_final(reviews: Sequence, judged: Sequence, meta: dict) -> tuple[dict, str, list[str]]:
+    """Final review and accepted reviews from recorded reviews (ReviewRecord, roster order) and
+    judged findings (JudgedFinding, after the human gate): (final_review data, markdown,
+    accepted review names "<worker>.attempt<n>")."""
+    outcome = {(jf.writer, jf.attempt, jf.index): jf.outcome for jf in judged}
+    items: list[MergedInput] = []
+    for rec in reviews:
+        if rec.review is None:
+            continue
+        for fc in rec.check.findings:
+            o = outcome.get((rec.worker, rec.attempt, fc.index))
+            if o is None:
+                continue
+            f = rec.review.findings[fc.index]
+            rng = ((fc.corrected_line_start, fc.corrected_line_end)
+                   if fc.corrected_line_start is not None and fc.corrected_line_end is not None
+                   else (f.line_start, f.line_end))
+            items.append(MergedInput(rec.worker, rec.attempt, fc.index, f, rng, o))
+    accepted: list[str] = []
+    for rec in reviews:
+        if rec.review is None or not rec.check.schema_valid:
+            continue
+        own = [outcome.get((rec.worker, rec.attempt, i)) for i in range(len(rec.review.findings))]
+        others = any(o in UPHELD for (w, _, _), o in outcome.items() if w != rec.worker)
+        if review_accepted(rec.review, own, others, fabricated=rec.check.fabricated):
+            accepted.append(f"{rec.worker}.attempt{rec.attempt}")
+    data, text = render_final_review(merge_findings(items), meta)
+    return data, text, accepted

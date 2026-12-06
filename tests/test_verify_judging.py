@@ -341,3 +341,158 @@ def test_garbage_judging_records_never_raise(judged):
     rep = verify_bundle(root, pub)
     assert not rep.ok and {f.stage for f in rep.failures} == {"judging"}
     assert rep == verify_bundle(root, pub)  # deterministic
+
+
+# -- fix round 1 -------------------------------------------------------------------------------
+
+@pytest.fixture
+def judged_live(tmp_path, make_repo, monkeypatch):
+    """The same flow on a live-shaped roster (two providers, no echo); the worker process is still
+    stubbed, so no provider is called."""
+    monkeypatch.setattr("hallmarked.orchestrator._Job._spawn", _fake_spawn)
+    monkeypatch.setattr("hallmarked.orchestrator.prepare_home", lambda *a, **k: None)
+    monkeypatch.setattr("hallmarked.orchestrator.preflight",
+                        lambda home, **k: {"ok": True, "summary": {}, "failed_checks": []})
+    repo, base, head = make_repo(BASE, HEAD)
+    snap = GitSnapshot(repo, base, head)
+    priv, pub = generate_keypair()
+    msgs = tmp_path / "msgs"
+    msgs.mkdir()
+
+    def put(name, text):
+        p = msgs / name
+        p.write_text(text, encoding="utf-8")
+        return [p]
+
+    files = {"w1": put("w1", review_json(A)), "w2": put("w2", review_json(A2)),
+             "j1.w1.attempt1.chunk0": put("a", verdict_json({0: "uphold"})),
+             "j2.w1.attempt1.chunk0": put("b", verdict_json({0: "uphold"})),
+             "j1.w2.attempt1.chunk0": put("c", verdict_json({0: "uphold"})),
+             "j2.w2.attempt1.chunk0": put("d", verdict_json({0: "uphold"}))}
+    ros = Roster(workers=[WorkerSpec(id="w1", provider="prov-a", model="model-w1"),
+                          WorkerSpec(id="w2", provider="prov-b", model="model-w2")],
+                 judges=[WorkerSpec(id="j1", provider="prov-a", model="model-j1"),
+                         WorkerSpec(id="j2", provider="prov-b", model="model-j2")])
+    res = run_job(tmp_path / "job", snap, ros, RUBRIC_DIR, Budgets(), private_key=priv, message_files=files)
+    assert res.status == "accepted"
+    return res.bundle_root, pub, priv
+
+
+def test_live_judged_bundle_verifies(judged_live):
+    root, pub, _ = judged_live
+    assert read(root, "job.json")["offline"] is False
+    rep = verify_bundle(root, pub)
+    assert rep.ok, rep.failures
+
+
+def test_offline_flipped_to_false_fails(judged):
+    root, pub, priv = judged
+    job, j = read(root, "job.json"), read(root, "judging.json")
+    job["offline"], j["allow_same_provider"] = False, False
+    reseal(root, priv, {"job.json": canonical_json(job), "judging.json": canonical_json(j)})
+    fails = judging_failures(verify_bundle(root, pub))
+    assert any(r == "job.json" and "roster" in d for r, d in fails), fails
+
+
+def test_offline_flipped_to_true_fails(judged_live):
+    root, pub, priv = judged_live
+    job, j = read(root, "job.json"), read(root, "judging.json")
+    job["offline"], j["allow_same_provider"] = True, True
+    reseal(root, priv, {"job.json": canonical_json(job), "judging.json": canonical_json(j)})
+    fails = judging_failures(verify_bundle(root, pub))
+    assert any(r == "job.json" and "offline" in d for r, d in fails), fails
+
+
+def test_reduced_flipped_fails(judged):
+    root, pub, priv = judged
+    job = read(root, "job.json")
+    job["reduced"] = True
+    reseal(root, priv, {"job.json": canonical_json(job)})
+    fails = judging_failures(verify_bundle(root, pub))
+    assert any(r == "job.json" and "reduced" in d for r, d in fails), fails
+
+
+def test_dropped_worker_review_fails(judged_live):
+    root, pub, priv = judged_live
+    drop = [p for p in read(root, "manifest.json")["files"]
+            if p.startswith(("reviews/w2.", "checks/w2.", "replies/w2.")) or ".w2." in p]
+    reseal(root, priv, {p: None for p in drop})
+    fails = judging_failures(verify_bundle(root, pub))
+    assert any(r == "reviews/w2.attempt1.json" and "no sealed review" in d for r, d in fails), fails
+
+
+def test_attempt_after_acceptable_attempt_fails(judged):
+    from hallmarked.bundle import BundleSnapshot
+    from hallmarked.checks import check_review
+    from hallmarked.rubric import Rubric
+    root, pub, priv = judged
+    raw = review_json(A)
+    rubric = Rubric.model_validate(read(root, "job.json")["rubric"])
+    check = check_review(raw, BundleSnapshot(root), rubric)
+    reply = {"raw": "openminion: " + raw, "extracted": True}
+    reseal(root, priv, {"reviews/w1.attempt2.json": raw.encode(),
+                        "checks/w1.attempt2.json": canonical_json(check.model_dump(mode="json")),
+                        "replies/w1.attempt2.json": canonical_json(reply)})
+    fails = judging_failures(verify_bundle(root, pub))
+    assert any(r == "reviews/w1.attempt2.json" and "mechanically acceptable" in d for r, d in fails), fails
+
+
+def test_list_call_name_never_raises(judged):
+    root, pub, priv = judged
+    j = read(root, "judging.json")
+    j["calls"][0]["name"] = ["x"]
+    reseal(root, priv, {"judging.json": canonical_json(j)})
+    fails = judging_failures(verify_bundle(root, pub))
+    assert all(r == "judging.json" and "stage error" not in d for r, d in fails), fails
+
+
+def test_dict_decision_never_raises(judged):
+    root, pub, priv = judged
+    d = read(root, "decisions/w2.attempt1.f0.json")
+    d["decision"] = {"a": 1}
+    reseal(root, priv, {"decisions/w2.attempt1.f0.json": canonical_json(d)})
+    fails = judging_failures(verify_bundle(root, pub))
+    assert all("stage error" not in d for _, d in fails), fails
+    assert any(r == "decisions/w2.attempt1.f0.json" for r, _ in fails), fails
+
+
+def test_edited_result_models_fail(judged):
+    root, pub, priv = judged
+    result = read(root, "result.json")
+    result["models"]["w1"] = "other-model"
+    reseal(root, priv, {"result.json": canonical_json(result)})
+    fails = judging_failures(verify_bundle(root, pub))
+    assert [r for r, _ in fails] == ["result.json"] and "models" in fails[0][1]
+
+
+def test_edited_result_review_summary_fails(judged):
+    root, pub, priv = judged
+    result = read(root, "result.json")
+    result["reviews"][0]["passed"] += 1
+    reseal(root, priv, {"result.json": canonical_json(result)})
+    fails = judging_failures(verify_bundle(root, pub))
+    assert [r for r, _ in fails] == ["result.json"] and "reviews" in fails[0][1]
+
+
+def test_result_summary_error_text_is_not_re_derived(judged):
+    root, pub, priv = judged
+    result = read(root, "result.json")
+    result["reviews"][0]["error"] = "timeout"
+    reseal(root, priv, {"result.json": canonical_json(result)})
+    assert verify_bundle(root, pub).ok
+
+
+def test_result_budget_must_be_an_object(judged):
+    root, pub, priv = judged
+    result = read(root, "result.json")
+    result["budget"] = []
+    reseal(root, priv, {"result.json": canonical_json(result)})
+    fails = judging_failures(verify_bundle(root, pub))
+    assert any(r == "result.json" and "budget" in d for r, d in fails), fails
+
+
+def test_verify_does_not_import_the_orchestrator():
+    import sys
+    code = "import sys, hallmarked.verify; print('hallmarked.orchestrator' in sys.modules)"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "False"

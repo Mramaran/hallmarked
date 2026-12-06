@@ -21,16 +21,14 @@ from pydantic import BaseModel
 from hallmarked.bundle import BundleSnapshot
 from hallmarked.canon import canonical_json, sha256_file, sha256_hex
 from hallmarked.checks import SUPPORTED_CHECKS_VERSIONS, check_review
-from hallmarked.judging import (REASON_NO_PAIR, REASON_NO_SECOND, SUPPORTED_JUDGING_VERSIONS,
-                                VERDICT_KEY, assign_judges, chunk_findings, decide,
-                                needs_second_opinion, parse_verdict, pick_second_opinion)
+from hallmarked.judging import (HUMAN_DECISIONS, SUPPORTED_JUDGING_VERSIONS, VERDICT_KEY,
+                                JudgeCall, JudgedFinding, ReviewRecord, apply_human_decision,
+                                call_info, call_votes, plan_first_round, plan_second_round, settle)
 from hallmarked.ledger import check_chain, read_ledger
-from hallmarked.merge import (UPHELD, MergedInput, job_status, merge_findings, render_final_review,
-                              review_accepted)
-from hallmarked.models import Finding, FindingStatus, ReviewCheck, parse_review
-from hallmarked.orchestrator import HUMAN_DECISIONS, JudgedFinding, ReviewRecord
+from hallmarked.merge import assemble_final, job_status
+from hallmarked.models import ReviewCheck, parse_review
 from hallmarked.reply import extract_json_text, extract_review_text
-from hallmarked.roster import Roster, WorkerSpec
+from hallmarked.roster import Roster, check_roster
 from hallmarked.rubric import Rubric
 from hallmarked.signing import verify_signature
 from hallmarked.snapshot import GitSnapshot, is_safe_path, normalized_bytes
@@ -320,7 +318,6 @@ def _stage_recheck(ctx: _Ctx) -> int:
 
 _REVIEW_REPLY_RE = re.compile(r"replies/([A-Za-z0-9_-]+)\.attempt([0-9]+)\.json")
 _DECISION_RE = re.compile(r"decisions/([A-Za-z0-9_-]+)\.attempt([0-9]+)\.f([0-9]+)\.json")
-_JUDGED = (FindingStatus.upheld, FindingStatus.misplaced)
 _JUDGED_STATUSES = ("accepted", "rejected", "disputed")
 _UNJUDGED_STATUSES = ("blocked", "budget_exceeded")
 _JUDGING_RECORDS = ("judging.json", "final_review.json", "final_review.md")
@@ -335,16 +332,6 @@ class _Abort(Exception):
     def __init__(self, record: str, detail: str):
         super().__init__(detail)
         self.record, self.detail = record, detail
-
-
-@dataclass(frozen=True)
-class _Call:
-    name: str
-    judge: str
-    writer: str
-    attempt: int
-    indexes: list[int]
-    second: bool
 
 
 def _short(value: object, limit: int = 200) -> str:
@@ -441,11 +428,11 @@ class _Judging:
                 self.fail(rel, "sealed text has no reply record in replies/")
 
     # -- recorded inputs --------------------------------------------------------
-    def load_reviews(self, roster: Roster) -> list[ReviewRecord]:
-        """The latest sealed attempt of every roster worker, in roster order, with its stored
-        check (the recheck stage proves the check re-derives)."""
+    def load_reviews(self, roster: Roster) -> dict[str, list[ReviewRecord]]:
+        """Every sealed attempt of every roster worker (roster order, attempts ascending), each
+        with its stored check (the recheck stage proves the check re-derives)."""
         ids = {w.id for w in roster.workers}
-        latest: dict[str, tuple[int, str]] = {}
+        found: dict[str, list[tuple[int, str]]] = {}
         for rel in sorted(self.files):
             if (m := _REVIEW_RE.fullmatch(rel)) is None:
                 continue
@@ -455,28 +442,103 @@ class _Judging:
             if str(int(m[2])) != m[2]:
                 self.fail(rel, "attempt number is not in canonical form")
                 continue
-            if m[1] not in latest or int(m[2]) > latest[m[1]][0]:
-                latest[m[1]] = (int(m[2]), m[2])
-        out = []
+            found.setdefault(m[1], []).append((int(m[2]), m[2]))
+        out: dict[str, list[ReviewRecord]] = {}
         for w in roster.workers:
-            if w.id not in latest:
-                continue
-            n, tag = latest[w.id]
-            review_path, check_path = f"reviews/{w.id}.attempt{tag}.json", f"checks/{w.id}.attempt{tag}.json"
-            text = self.text(review_path)
-            try:
-                check = ReviewCheck.model_validate(self.read(check_path))
-            except _Abort:
-                raise
-            except Exception as e:
-                raise _Abort(check_path, f"check invalid: {_exc(e)}") from None
-            review = parse_review(text)[0] if check.schema_valid else None
-            if check.schema_valid and review is None:
-                raise _Abort(review_path, "check says schema-valid but the review does not parse")
-            if review is not None and any(not 0 <= fc.index < len(review.findings) for fc in check.findings):
-                raise _Abort(check_path, "check names a finding index the review does not have")
-            out.append(ReviewRecord(worker=w.id, model=w.model, attempt=n, review=review, check=check))
+            for n, tag in sorted(found.get(w.id, [])):
+                review_path, check_path = f"reviews/{w.id}.attempt{tag}.json", f"checks/{w.id}.attempt{tag}.json"
+                text = self.text(review_path)
+                try:
+                    check = ReviewCheck.model_validate(self.read(check_path))
+                except _Abort:
+                    raise
+                except Exception as e:
+                    raise _Abort(check_path, f"check invalid: {_exc(e)}") from None
+                review = parse_review(text)[0] if check.schema_valid else None
+                if check.schema_valid and review is None:
+                    raise _Abort(review_path, "check says schema-valid but the review does not parse")
+                if review is not None and any(not 0 <= fc.index < len(review.findings) for fc in check.findings):
+                    raise _Abort(check_path, "check names a finding index the review does not have")
+                out.setdefault(w.id, []).append(
+                    ReviewRecord(worker=w.id, model=w.model, attempt=n, review=review, check=check))
         return out
+
+    def check_roster_verdict(self, roster: Roster) -> None:
+        """A judged job ran only because its roster passed check_roster; offline and reduced in
+        job.json are that verdict's, not free claims."""
+        offline, reduced = self.job.get("offline"), self.job.get("reduced")
+        if not isinstance(offline, bool) or not isinstance(reduced, bool):
+            self.fail("job.json", "offline and reduced must be booleans")
+            return
+        v = check_roster(roster, allow_echo=offline)
+        if not v.ok:
+            self.fail("job.json", f"roster fails the roster rules: {'; '.join(v.reasons)}")
+        if v.offline != offline:
+            self.fail("job.json", f"offline is {offline} but the roster's verdict is {v.offline}")
+        if v.reduced != reduced:
+            self.fail("job.json", f"reduced is {reduced} but the roster's verdict is {v.reduced}")
+
+    def check_coverage(self, roster: Roster, attempts: dict[str, list[ReviewRecord]]) -> None:
+        """Every roster worker has attempt 1, attempts are contiguous, none follows a mechanically
+        acceptable attempt, and none exceeds budgets.max_attempts. A missing retry is allowed (a
+        failed launch ends a worker without one)."""
+        budgets = self.job.get("budgets")
+        limit = budgets.get("max_attempts") if isinstance(budgets, dict) else None
+        if not isinstance(limit, int) or isinstance(limit, bool):
+            self.fail("job.json", "budgets.max_attempts is not an integer")
+            limit = None
+        for w in roster.workers:
+            recs = attempts.get(w.id, [])
+            if not recs:
+                self.fail(f"reviews/{w.id}.attempt1.json", "roster worker has no sealed review")
+                continue
+            for k, rec in enumerate(recs):
+                rel = f"reviews/{w.id}.attempt{rec.attempt}.json"
+                if rec.attempt != k + 1:
+                    self.fail(rel, f"attempts are not contiguous from 1 (expected attempt {k + 1})")
+                elif k and recs[k - 1].check.mechanically_acceptable:
+                    self.fail(rel, "attempt follows a mechanically acceptable attempt")
+                elif limit is not None and rec.attempt > limit:
+                    self.fail(rel, f"attempt exceeds budgets.max_attempts {limit}")
+
+    def check_result_records(self, roster: Roster, attempts: dict[str, list[ReviewRecord]],
+                             result: dict) -> None:
+        """result.json models from the roster and review summaries from checks/; only each
+        summary's error text is taken as recorded."""
+        models = {w.id: w.model for w in [*roster.workers, *roster.judges]}
+        if result.get("models") != models:
+            self.fail("result.json", f"models recorded {_short(result.get('models'))}, re-derived {_short(models)}")
+        stored_list = result.get("reviews")
+        if not isinstance(stored_list, list):
+            self.fail("result.json", "reviews is not a list")
+            return
+        stored: dict[tuple[str, int], dict] = {}
+        for e in stored_list:
+            key = (e.get("worker"), e.get("attempt")) if isinstance(e, dict) else None
+            if (key is None or not isinstance(key[0], str) or not isinstance(key[1], int)
+                    or isinstance(key[1], bool) or key in stored):
+                self.fail("result.json", f"reviews entry {_short(e)} is malformed or duplicated")
+                continue
+            stored[key] = e
+        derived: dict[tuple[str, int], dict] = {}
+        for w in roster.workers:
+            for rec in attempts.get(w.id, []):
+                c = rec.check
+                derived[(rec.worker, rec.attempt)] = {
+                    "worker": rec.worker, "attempt": rec.attempt, "schema_valid": c.schema_valid,
+                    "mechanically_acceptable": c.mechanically_acceptable, "passed": c.passed,
+                    "fabricated": c.fabricated, "unsupported": c.unsupported}
+        for key in sorted(set(stored) | set(derived)):
+            s, d = stored.get(key), derived.get(key)
+            label = f"{key[0]}.attempt{key[1]}"
+            if s is None or d is None:
+                self.fail("result.json", f"reviews: {label} is {'not recorded' if s is None else 'not a sealed review'}")
+                continue
+            error = s.get("error")
+            if not (error is None or isinstance(error, str)):
+                self.fail("result.json", f"reviews: {label} error is not a string or null")
+            if {k: v for k, v in s.items() if k != "error"} != d:
+                self.fail("result.json", f"reviews: {label} recorded {_short(s)}, re-derived {_short(d)}")
 
     # -- main -------------------------------------------------------------------
     def run(self) -> None:
@@ -486,15 +548,18 @@ class _Judging:
             rubric = Rubric.model_validate(job.get("rubric"))
         except Exception as e:
             raise _Abort("job.json", f"roster or rubric invalid: {_exc(e)}") from None
-        reviews = self.load_reviews(roster)
+        attempts = self.load_reviews(roster)
+        reviews = [attempts[w.id][-1] for w in roster.workers if w.id in attempts]
         result = self.read("result.json")
         if not isinstance(result, dict):
             raise _Abort("result.json", "result.json is not a JSON object")
         status = result.get("status")
         budget = result.get("budget")
+        if not isinstance(budget, dict):
+            self.fail("result.json", "budget is not an object")
         stopped_by = budget.get("stopped_by") if isinstance(budget, dict) else None
         decisions = sorted(f for f in self.files if f.startswith("decisions/"))
-
+        self.check_result_records(roster, attempts, result)
         if status in _UNJUDGED_STATUSES:
             if status == "budget_exceeded" and not (isinstance(stopped_by, str) and stopped_by):
                 self.fail("result.json", "status budget_exceeded without budget.stopped_by")
@@ -508,6 +573,8 @@ class _Judging:
             raise _Abort("result.json", f"unknown job status {status!r}")
         if stopped_by is not None:
             self.fail("result.json", f"status {status} but budget.stopped_by is {stopped_by!r}")
+        self.check_roster_verdict(roster)
+        self.check_coverage(roster, attempts)
         missing = [r for r in _JUDGING_RECORDS if r not in self.files]
         for rel in missing:
             self.fail(rel, f"missing; required for a job that ended {status}")
@@ -527,116 +594,45 @@ class _Judging:
             self.fail("judging.json", f"allow_same_provider {allow} does not match job.json "
                                       f"offline {job.get('offline')!r}")
 
-        judged, calls, infos = self.derive_judging(roster, rubric, reviews, allow)
+        judged, infos = self.derive_judging(roster, rubric, reviews, allow)
         self.apply_decisions(judged, decisions)
         self.compare_judging(judging, allow, infos, judged)
         if not missing:
             self.compare_final(job, rubric, reviews, judged, result)
 
     def derive_judging(self, roster: Roster, rubric: Rubric, reviews: list[ReviewRecord],
-                       allow: bool) -> tuple[list[JudgedFinding], list[_Call], list[dict]]:
+                       allow: bool) -> tuple[list[JudgedFinding], list[dict]]:
         """Re-run the judging phase's pure steps. Votes come only from each expected call's
         finding indexes and its sealed verdict text, never from the recorded call errors."""
         questions = rubric.judge_questions
-        judges = list(roster.judges)
-        pool = judges + list(roster.workers)
-
-        def calls_for(judge: WorkerSpec, rec: ReviewRecord, items: list[tuple[int, Finding]],
-                      second: bool) -> list[_Call]:
-            tag = ".second" if second else ""
-            return [_Call(f"{judge.id}.{rec.worker}.attempt{rec.attempt}{tag}.chunk{k}", judge.id,
-                          rec.worker, rec.attempt, [i for i, _ in chunk], second)
-                    for k, chunk in enumerate(chunk_findings(items, questions))]
-
-        judged: list[JudgedFinding] = []
-        pairs: dict[tuple[str, int], tuple[WorkerSpec, WorkerSpec] | None] = {}
-        first: list[_Call] = []
-        for rec in reviews:
-            if rec.review is None or not rec.check.schema_valid:
-                continue
-            items = [(fc.index, rec.review.findings[fc.index]) for fc in rec.check.findings
-                     if fc.status in _JUDGED]
-            if not items:
-                continue
-            pair = assign_judges(rec.model, judges, allow_same_provider=allow)
-            pairs[(rec.worker, rec.attempt)] = pair
-            status = {fc.index: fc.status.value for fc in rec.check.findings}
-            for i, f in items:
-                judged.append(JudgedFinding(
-                    writer=rec.worker, writer_model=rec.model, attempt=rec.attempt, index=i,
-                    severity=f.severity.value, mechanical_status=status[i], finding=f,
-                    judges=[j.id for j in pair] if pair else [], votes=[]))
-            if pair is not None:
-                for j in pair:
-                    first += calls_for(j, rec, items, False)
-
-        votes: dict[str, dict[int, str | None]] = {}
+        plan = plan_first_round(reviews, roster.judges, questions, allow)
+        results: dict[str, dict[int, str | None]] = {}
         infos: list[dict] = []
 
-        def run_calls(calls: list[_Call]) -> None:
+        def run_calls(calls: list[JudgeCall]) -> None:
             for call in calls:
                 rel = f"verdicts/{call.name}.json"
+                text = ""
                 if rel not in self.files:
                     self.fail(rel, "expected judge call has no sealed verdict")
-                    text = ""
                 else:
                     try:
                         text = self.text(rel)
                     except _Abort as a:
                         self.fail(a.record, a.detail)
-                        text = ""
-                parsed, parse_error = parse_verdict(text, call.indexes, len(questions))
-                votes[call.name] = {i: (parsed[i].overall if i in parsed else None) for i in call.indexes}
-                infos.append({"name": call.name, "judge": call.judge, "writer": call.writer,
-                              "attempt": call.attempt, "indexes": list(call.indexes),
-                              "second_opinion": call.second, "parse_error": parse_error})
+                results[call.name], parse_error = call_votes(call, text, len(questions))
+                infos.append(call_info(call, None, parse_error))
 
-        run_calls(first)
-        second: list[_Call] = []
+        run_calls(plan.first_calls)
+        run_calls(plan_second_round(plan, list(roster.judges) + list(roster.workers), results, questions))
+        settle(plan, results)
 
-        def vote(judge_id: str, jf: JudgedFinding, is_second: bool) -> str | None:
-            for call in (*first, *second):
-                if ((call.judge, call.writer, call.attempt, call.second) == (judge_id, jf.writer, jf.attempt, is_second)
-                        and jf.index in call.indexes):
-                    return votes.get(call.name, {}).get(jf.index)
-            return None
-
-        recs = {(r.worker, r.attempt): r for r in reviews}
-        second_items: dict[tuple[str, int], list[tuple[int, Finding]]] = {}
-        seconds: dict[tuple[str, int], WorkerSpec] = {}
-        for jf in judged:
-            key = (jf.writer, jf.attempt)
-            pair = pairs[key]
-            if pair is None:
-                jf.outcome, jf.reason = "disputed", REASON_NO_PAIR
-                continue
-            jf.votes = [vote(j.id, jf, False) for j in pair]
-            if not needs_second_opinion(jf.severity, *jf.votes):
-                continue
-            pick = pick_second_opinion(jf.writer_model, pair, pool)
-            if pick is None:
-                jf.outcome, jf.reason = "disputed", REASON_NO_SECOND
-                continue
-            jf.second_judge = pick.id
-            seconds[key] = pick
-            second_items.setdefault(key, []).append((jf.index, jf.finding))
-        for key, items in second_items.items():
-            second += calls_for(seconds[key], recs[key], items, True)
-        run_calls(second)
-
-        for jf in judged:
-            if jf.reason:
-                continue
-            if jf.second_judge is not None:
-                jf.second_vote = vote(jf.second_judge, jf, True)
-            jf.outcome, jf.reason = decide(jf.severity, jf.votes[0], jf.votes[1], jf.second_vote)
-
-        expected = {f"verdicts/{c.name}.json" for c in (*first, *second)}
+        expected = {f"verdicts/{c.name}.json" for c in (*plan.first_calls, *plan.second_calls)}
         for rel in sorted(f for f in self.files if f.startswith("verdicts/")):
             if rel not in expected:
                 self.fail(rel, "sealed verdict is not a judge call the recorded data calls for")
         infos.sort(key=lambda c: c["name"])
-        return judged, [*first, *second], infos
+        return plan.judged, infos
 
     def apply_decisions(self, judged: list[JudgedFinding], decisions: list[str]) -> None:
         by_key = {(jf.writer, jf.attempt, jf.index): jf for jf in judged}
@@ -658,13 +654,13 @@ class _Judging:
                 self.fail(a.record, a.detail)
                 continue
             if (not isinstance(d, dict) or set(d) != _DECISION_KEYS or d.get("by") != "human"
-                    or d.get("decision") not in HUMAN_DECISIONS):
+                    or not isinstance(d.get("decision"), str) or d["decision"] not in HUMAN_DECISIONS):
                 self.fail(rel, "decision record is not {decision: uphold|reject, by: human, finding}")
                 continue
             if d["finding"] != jf.finding.model_dump(mode="json"):
                 self.fail(rel, "decision record's finding differs from the sealed finding")
                 continue
-            jf.decision, jf.outcome = d["decision"], HUMAN_DECISIONS[d["decision"]]
+            apply_human_decision(jf, d["decision"])
 
     def compare_judging(self, judging: dict, allow: bool, infos: list[dict],
                         judged: list[JudgedFinding]) -> None:
@@ -672,9 +668,14 @@ class _Judging:
         before = len(self.ctx.failures)
         stored_calls = judging.get("calls")
         stored_calls = stored_calls if isinstance(stored_calls, list) else []
-        stored = {c.get("name"): c for c in stored_calls if isinstance(c, dict)}
+        stored: dict[str, dict] = {}
+        for c in stored_calls:
+            if not isinstance(c, dict) or not isinstance(c.get("name"), str):
+                self.fail(rec, f"calls entry {_short(c)} is not an object with a string name")
+            else:
+                stored[c["name"]] = c
         names = [i["name"] for i in infos]
-        extra = sorted(str(n) for n in stored if n not in names)
+        extra = sorted(n for n in stored if n not in names)
         absent = [n for n in names if n not in stored]
         if extra or absent:
             self.fail(rec, f"calls differ: recorded but not re-derived {extra[:5]}, "
@@ -714,29 +715,7 @@ class _Judging:
         meta = self.read("snapshot/meta.json")
         if not isinstance(meta, dict):
             raise _Abort("snapshot/meta.json", "snapshot/meta.json is not a JSON object")
-        outcome = {(jf.writer, jf.attempt, jf.index): jf.outcome for jf in judged}
-        items: list[MergedInput] = []
-        for rec in reviews:
-            if rec.review is None:
-                continue
-            for fc in rec.check.findings:
-                o = outcome.get((rec.worker, rec.attempt, fc.index))
-                if o is None:
-                    continue
-                f = rec.review.findings[fc.index]
-                rng = ((fc.corrected_line_start, fc.corrected_line_end)
-                       if fc.corrected_line_start is not None and fc.corrected_line_end is not None
-                       else (f.line_start, f.line_end))
-                items.append(MergedInput(rec.worker, rec.attempt, fc.index, f, rng, o))
-        accepted: list[str] = []
-        for rec in reviews:
-            if rec.review is None or not rec.check.schema_valid:
-                continue
-            own = [outcome.get((rec.worker, rec.attempt, i)) for i in range(len(rec.review.findings))]
-            others = any(o in UPHELD for (w, _, _), o in outcome.items() if w != rec.worker)
-            if review_accepted(rec.review, own, others, fabricated=rec.check.fabricated):
-                accepted.append(f"{rec.worker}.attempt{rec.attempt}")
-        data, text = render_final_review(merge_findings(items), {
+        data, text, accepted = assemble_final(reviews, judged, {
             "id": job.get("id"), "base_sha": meta.get("base_sha"), "head_sha": meta.get("head_sha"),
             "rubric": rubric.name})
         if (self.ctx.root / "final_review.json").read_bytes() != canonical_json(data):
