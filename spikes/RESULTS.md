@@ -93,3 +93,46 @@ Scripts: `spikes/s4_worker.py`, `spikes/s4_two_workers.py` (two processes starte
 Consequence for plan 2: one process per worker with its own `OPENMINION_HOME` (after
 `openminion config init`) shows no shared-state collision on `echo`. Needs one confirming run on
 a live provider before the claim is "works" rather than "echo only".
+
+## S5. Skills, memory and tasks
+
+Isolated home `/tmp/om-spike/home-skill`, provider `echo`. Skills, memory and tasks are not
+`Agent` constructor arguments (`api/agent.py:69-84`); each attaches through the home's stores,
+written by CLI commands.
+
+**Skills: worked when the skill is named; echo only.**
+
+| Step | Outcome | Evidence |
+|---|---|---|
+| `openminion skill ingest --file <dir>/SKILL.md --scope global --trust trusted_local` | worked, state `pending admission`; parse warnings `h2_flattened_into_parent` for our `##` sections, `companion_metadata_unavailable` | |
+| `openminion skill admit --skill-id hallmarked_code_review --version-hash <h> --expected-active-version-hash none --target-status verified --reason spike` | failed: `status.requires_verification` | needs the three verification flags |
+| same plus `--verification-check manual_review --verification-result passed --verification-evidence-ref <ref>` | worked: `verified`, active | `none` for "no active version" is a magic string (`modules/skill/cli_admission.py:38`) |
+| `Agent.run("Review this diff.")` | skill not selected | `working_state.active_skill_id` null |
+| `Agent.run("Use the hallmarked-code-review skill to review this diff.")` | skill selected | telemetry `skill.shortlisted`, `skill.prerouting`, `skill.selected`; `skill_runs` row; `working_state.active_skill_id = hallmarked_code_review`; marker found in `context.manifest.created` events. Selection is by intent/name matching (`modules/brain/bootstrap/skill/pipeline.py:515`, `:549`). |
+| Visible from Python | no: `AgentRunResult.run_state` is empty; only the home's SQLite stores show it | `spikes/s5_skill.py` |
+
+Consequence for plan 2: ingest and admit the rubric skill into each worker home, and name it in
+the worker's message. Whether its text changes a live model's output is not shown by `echo`.
+
+**Memory: failed to reach the turn.**
+
+| Step | Outcome | Evidence |
+|---|---|---|
+| `openminion memory blocks pin active_mission "LESSON-MARKER-42 ..." --agent-id openminion` | failed: `--sqlite <path> is required when no factory override is set` | does not derive the store from `OPENMINION_HOME` |
+| same with `--sqlite $OPENMINION_HOME/.openminion/memory/memory.db`, then again with `.../state/brain/memory.db` | stored (`ok: true`, row in `sophiagraph_memory_blocks` of each db) | |
+| New process `Agent.run("What is the current mission?")` | block not used: `openminion status context-trace --session <id> --json` shows `memory_block_refs: []` and memory bucket `total_available: 0` on every trace | `spikes/s5_memory.py`. Not found: which store, scope ids or config the turn reads blocks from. |
+
+Consequence for plan 2: use the spec's fallback (lessons file passed in the prompt). Memory
+stays a probe target in plan 4.
+
+**Tasks: create worked; runs need the daemon.**
+
+| Step | Outcome | Evidence |
+|---|---|---|
+| `openminion cron create --instruction "canary tick TASK-MARKER-7" --every-ms 60000 --name s5-canary --json` | worked: task stored, `enabled: true` | `scheduler.state: degraded`, `reason: daemon_identity_mismatch`, note "Runs will only execute while the OpenMinion daemon is running" |
+| `openminion cron run --job-id <id> --json` | queued only: `state: queued`, `started_at: null`, `output: {}` | nothing executes without the daemon |
+| Daemon-hosted run | not run: would leave a long-running service; tasks are first in the spec's cut order | |
+| `NotImplementedError` paths | present for cron on linked tasks and several lifecycle hooks | `modules/task/runtime/lifecycle_models.py:199, 244-256`; `modules/task/runtime/lifecycle_schedule.py:244` (payload replacement) |
+
+Consequence for plan 2: none (canary scheduling belongs to plan 4); fallback per spec is system
+cron.
