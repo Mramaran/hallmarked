@@ -53,3 +53,24 @@ Isolated `OPENMINION_HOME` per provider under `/tmp/om-spike/`.
 
 Consequence for plan 2 so far: no live provider works on this machine yet. `echo` works for
 offline paths.
+
+## S3. `echo` provider with `output_type`
+
+Script: `spikes/s3_echo_output_type.py` (provider `echo`, `output_type=hallmarked.models.Review`).
+Run: `uv run --no-project --with openminion==0.1.25 --with-editable ./ python spikes/s3_echo_output_type.py`.
+
+| Case | Outcome | Note |
+|---|---|---|
+| Fresh `OPENMINION_HOME` without `config init` | failed: `ConfigManagerError: config file not found: <home>/.openminion/agents.json` | The SDK does not default; callers must run `openminion config init` (or pass `config_path`/`runtime`) first. |
+| 1 valid review JSON (control) | worked: returned `Review` with 1 finding | `echo` replies `openminion: <user text>`, so the whole reply is not JSON; validation succeeds only through the first-object recovery (`api/agent.py:263-271`). |
+| 2 review wrapped in prose | worked: returned `Review` | Same recovery path. |
+| 3 a small JSON object before the review | failed: `AgentOutputValidationError` (validated `{"note": "draft"}`, missing fields) | Bug candidate 2 reproduced: `_extract_json_object` returns the first decodable object only (`api/agent.py:443-456`), so a valid later object is never tried. |
+| 4 top-level list, `output_type=Review` | failed as expected: the first finding object is recovered and fails `Review` | No way to return a list through a pydantic model. |
+| 5 13,201 characters then a valid review | failed: reply is `This request is too long to start as a task: it has 13,201 character…`, then `AgentOutputValidationError` | Confirms the reported fact: turns above `TASK_CONTEXT_MAX_CHARS` (12,000) get a canned refusal that then fails output validation. |
+| 6 top-level list, `output_type=list[Finding]` | **silent wrong result**: returned a `list` of 157 single characters (`['o', 'p', 'e', ...]`), no exception | New bug: non-pydantic `output_type` is coerced with `output_type(text)` (`api/agent.py:278`); `list[Finding]("...")` is `list(str)`. Worse than candidate 2: the caller gets a wrong value instead of an error. |
+| `result.stats` (case 1) | `{'input_tokens': 0, 'output_tokens': 0, 'cache_read_tokens': 0, 'llm_calls': 4, 'tool_calls': 0, 'tool_errors': 0, 'duration_ms': 179}` | One `echo` turn counts 4 LLM calls. |
+
+Consequence for plan 2: the real `Agent` path can be tested offline with `echo` (spec section 13
+confirmed), but only because of the first-object recovery: an offline test review must be the
+only JSON object in the text, and stay under 12,000 characters. Workers must not use a list
+`output_type`.
