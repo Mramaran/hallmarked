@@ -17,7 +17,8 @@ from hallmarked.snapshot import (SnapshotSource, apply_check, is_safe_path, norm
                                  patch_touched_paths)
 
 _WORKER_RE = re.compile(r"[A-Za-z0-9_-]+")
-_OWNED_PREFIXES = ("snapshot/", "reviews/", "checks/")
+_VERDICT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_OWNED_PREFIXES = ("snapshot/", "reviews/", "checks/", "verdicts/")
 _RESERVED = frozenset({"job.json", "ledger.jsonl", "manifest.json"})
 
 
@@ -95,6 +96,14 @@ class BundleWriter:
         self._sealed.add((worker, attempt))
         return digest
 
+    def seal_verdict(self, name: str, text: str) -> str:
+        """Seal a judge's extracted verdict text as verdicts/<name>.json, before it is parsed."""
+        self._live()
+        if (not isinstance(name, str) or not _VERDICT_NAME_RE.fullmatch(name) or ".." in name
+                or len(name) > 200):
+            raise ValueError(f"invalid verdict name: {name!r}")
+        return self._write(f"verdicts/{name}.json", text.encode("utf-8"), "verdict_sealed")
+
     def add_check(self, worker: str, attempt: int, check: ReviewCheck,
                   review: Review | None, src: SnapshotSource) -> None:
         self._live()
@@ -117,6 +126,19 @@ class BundleWriter:
 
     def add_json(self, relpath: str, obj: Any, kind: str) -> None:
         self._live()
+        self._check_record_path(relpath)
+        self._write(relpath, canonical_json(obj), "record_added", {"kind": kind})
+
+    def add_text(self, relpath: str, text: str, kind: str) -> None:
+        """A UTF-8 text record; same path rules as add_json."""
+        self._live()
+        self._check_record_path(relpath)
+        self._write(relpath, text.encode("utf-8"), "record_added", {"kind": kind})
+
+    @staticmethod
+    def _check_record_path(relpath: str) -> None:
+        if not isinstance(relpath, str):
+            raise ValueError(f"bundle path is not a string: {relpath!r}")
         if relpath in _RESERVED:
             raise ValueError(f"reserved bundle path: {relpath}")
         if (not relpath or PurePosixPath(relpath).as_posix() != relpath
@@ -125,7 +147,6 @@ class BundleWriter:
             raise ValueError(f"bundle path is not normalised: {relpath!r}")
         if relpath.startswith(_OWNED_PREFIXES):
             raise ValueError(f"bundle path is reserved for built-in records: {relpath}")
-        self._write(relpath, canonical_json(obj), "record_added", {"kind": kind})
 
     def close(self, private_raw: bytes | None = None) -> str:
         self._live()

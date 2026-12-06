@@ -278,6 +278,8 @@ def run_spec(spec: dict, record: dict) -> None:
     instructions, message = args["instructions"], args["message"]
     turn_timeout = spec.get("turn_timeout_s")
     session_id = f"{job_dir.name}-{worker}"
+    if (spec.get("role") or "reviewer") == "judge":  # a fresh session per judge call: no earlier findings in context
+        session_id += "-" + hashlib.sha256(out_name(spec).encode("utf-8")).hexdigest()[:16]
 
     with log.call("agent", "construct", provider, model):
         from openminion import Agent

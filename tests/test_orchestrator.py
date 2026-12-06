@@ -17,8 +17,18 @@ SLEEPER = ["sh", "-c", "sleep 30"]  # ignores the spec path appended as $0
 BAD_CLAIM = "w2-unique-claim the loop never terminates"
 
 
+JUDGES = [WorkerSpec(id=j, provider="echo", model=f"echo-{j}") for j in ("j1", "j2", "j3")]
+
+
 def echo_roster(*ids):
-    return Roster(workers=[WorkerSpec(id=i, provider="echo", model=f"echo-{i}") for i in ids])
+    return Roster(workers=[WorkerSpec(id=i, provider="echo", model=f"echo-{i}") for i in ids], judges=JUDGES)
+
+
+def uphold_all(n_findings: int = 1) -> str:
+    """An echo judge's verdict upholding findings 0..n-1 on the rubric's three questions."""
+    return json.dumps({"verdicts": [{"finding_index": i, "overall": "uphold",
+                                     "criteria": [{"result": "pass", "reason": "r"}] * 3}
+                                    for i in range(n_findings)]})
 
 
 def write(path: Path, text: str) -> Path:
@@ -71,9 +81,11 @@ def test_valid_and_fabricated_then_revision(tmp_path, setup):
     good = write(msgs / "good.json", review_with(claim=GOOD_CLAIM))
     bad = write(msgs / "bad.json", review_with(claim=BAD_CLAIM, quote="this text is nowhere in the file"))
     fixed = write(msgs / "fixed.json", review_with(claim=BAD_CLAIM + " fixed"))
+    uphold = write(msgs / "uphold.json", uphold_all())
+    judge_files = {f"{j}.{w}.chunk0": [uphold] for j in ("j1", "j2") for w in ("w1.attempt1", "w2.attempt2")}
     job = tmp_path / "job"
     res = run_job(job, snap, echo_roster("w1", "w2"), RUBRIC_DIR, Budgets(), allow_echo=True,
-                  private_key=priv, message_files={"w1": [good], "w2": [bad, fixed]})
+                  private_key=priv, message_files={"w1": [good], "w2": [bad, fixed], **judge_files})
     assert res.status == "accepted"
     verified(res, pub)
     root = res.bundle_root
@@ -237,7 +249,7 @@ def test_serial_provider_env_isolation_and_silent_crash(tmp_path, setup, monkeyp
     cmd = ["sh", "-c", f'echo "start $(date +%s%N)" >> "{times}"; env > "$0.env"; sleep 0.3; '
                        f'echo "end $(date +%s%N)" >> "{times}"; exit 3']
     roster = Roster(workers=[WorkerSpec(id=i, provider="echo", model=f"echo-{i}") for i in ("w1", "w2", "w3")],
-                    concurrency={"echo": 1})
+                    judges=JUDGES, concurrency={"echo": 1})
     job = tmp_path / "job"
     res = run_job(job, snap, roster, RUBRIC_DIR,
                   Budgets(worker_timeout_s=100, max_attempts=1, max_model_calls=60),

@@ -9,7 +9,9 @@ from conftest import BASE, HEAD, RUBRIC_DIR, review_with
 from hallmarked.cli import app
 
 runner = CliRunner()
-ROSTER = "workers:\n  - {id: w1, provider: echo, model: echo-a}\n  - {id: w2, provider: echo, model: echo-b}\n"
+ROSTER = ("workers:\n  - {id: w1, provider: echo, model: echo-a}\n  - {id: w2, provider: echo, model: echo-b}\n"
+          "judges:\n  - {id: j1, provider: echo, model: echo-j1}\n  - {id: j2, provider: echo, model: echo-j2}\n"
+          "  - {id: j3, provider: echo, model: echo-j3}\n")
 
 
 def hallmarked_verify(bundle: Path, pub: Path) -> subprocess.CompletedProcess:
@@ -34,19 +36,21 @@ def base_args(env, out, *extra):
             "--rubric", str(RUBRIC_DIR), "--out", str(out), "--key", str(keys / "hallmarked.key"), *extra]
 
 
-def test_offline_review_accepted_and_verifies(tmp_path, env):
+def test_offline_review_judged_and_verifies(tmp_path, env):
+    # echo judges without verdict message files (the CLI flag for them comes with the judging CLI)
+    # echo their message back, which is no verdict: every finding is disputed, exit 5
     good = tmp_path / "good.txt"
     good.write_text(review_with(), encoding="utf-8")
     out = tmp_path / "job"
     res = runner.invoke(app, base_args(env, out, "--allow-echo", "--message-file", f"w1={good}",
                                        "--message-file", f"w2={good}"))
-    assert res.exit_code == 0, res.output
+    assert res.exit_code == 5, res.output
     lines = res.output.splitlines()
     assert "OFFLINE" not in res.output
     reviews = [l for l in lines if l.startswith(("w1 1 ", "w2 1 "))]
     assert len(reviews) == 2 and all(l.endswith(" [offline]") for l in reviews)
     assert any(l.startswith("w1 1 ") and "passed 1" in l for l in lines)
-    assert "job status: accepted [offline]" in lines
+    assert "job status: disputed [offline]" in lines
     job_text = (out / "bundle" / "job.json").read_text()
     assert str(tmp_path) not in job_text
     import json

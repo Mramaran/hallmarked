@@ -45,3 +45,14 @@ def record_reply(writer: BundleWriter, worker: str, attempt: int, reply: str, re
         record["error"] = error
     writer.add_json(f"replies/{worker}.attempt{attempt}.json", record, kind="worker_reply")
     return writer.seal_review(worker, attempt, review_text)
+
+
+def record_judge_reply(writer: BundleWriter, name: str, reply: str, verdict_text: str,
+                       error: str | None = None) -> str:
+    """Record a judge's raw reply as replies/<name>.json, then seal the verdict text as
+    verdicts/<name>.json. Callers parse the verdict only after this returns."""
+    record: dict = {"raw": reply, "extracted": verdict_text.strip() != reply.strip()}
+    if error is not None:
+        record["error"] = error
+    writer.add_json(f"replies/{name}.json", record, kind="judge_reply")
+    return writer.seal_verdict(name, verdict_text)

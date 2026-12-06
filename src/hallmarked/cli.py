@@ -123,7 +123,7 @@ def check(
     raise typer.Exit(0 if result.mechanically_acceptable else 1)
 
 
-_REVIEW_EXIT = {"accepted": 0, "rejected": 1, "blocked": 3, "budget_exceeded": 4}
+_REVIEW_EXIT = {"accepted": 0, "rejected": 1, "blocked": 3, "budget_exceeded": 4, "disputed": 5}
 
 
 def _parse_message_files(values: list[str], worker_ids: set[str]) -> dict[str, list[Path]]:

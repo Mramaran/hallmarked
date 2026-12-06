@@ -9,6 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from hallmarked.models import Finding, validation_text
 from hallmarked.roster import WorkerSpec, normalise_model
 
+JUDGING_VERSION = "1"
+SUPPORTED_JUDGING_VERSIONS = frozenset({"1"})
+VERDICT_KEY = "verdicts"
 MESSAGE_LIMIT = 11000
 _FIELD_CLIP = 3000
 _SMALL_CLIP = 500
