@@ -1,0 +1,153 @@
+# Hallmarked
+
+Hallmarked runs several independent agent reviewers on a pull request or issue, keeps only the findings that survive mechanical checks and a cross-model judge, and leaves an evidence bundle anyone can verify and replay.
+
+## Status
+
+| Part | State |
+|---|---|
+| Mechanical checks, evidence bundle, offline verify | implemented |
+| Live multi-model review on OpenMinion | not yet implemented |
+
+What exists today is the model-free core: you give it a review (a JSON file) and a git repository, it checks every finding against the code, writes a signed bundle, and `verify` re-checks that bundle offline. It makes no network calls and calls no model.
+
+## Install
+
+Needs Python 3.11 or newer, [uv](https://docs.astral.sh/uv/) and git.
+
+```bash
+uv sync
+```
+
+Run the commands below from this folder (`hallmarked/`), because `check` looks for its rubric in `rubrics/code-review` relative to the current directory (override with `--rubric`). Use `uv run hallmarked ...`, or activate `.venv` and call `hallmarked ...`.
+
+## Walkthrough
+
+The example target is a one-line change in the public OpenMinion repository. Both commits are pinned by full SHA. The only network use is the `git fetch`; Hallmarked itself never touches the network.
+
+1. Pick a scratch folder and fetch the two commits (the head commit and its parent):
+
+```bash
+export WORK=/tmp/hallmarked-walkthrough
+mkdir -p "$WORK"
+git init -q "$WORK/openminion"
+git -C "$WORK/openminion" remote add origin https://github.com/openminion/openminion
+git -C "$WORK/openminion" fetch -q --depth 2 origin 5cdbafdf6552873ad1a26ce3af9ace1560c590db
+```
+
+2. Create a signing key pair (the private key never leaves `$WORK/keys`, keep it out of version control):
+
+```bash
+uv run hallmarked keygen --out "$WORK/keys"
+```
+
+3. Write a review. The finding quotes line 78 of `tests/scripts/test_release_workflow.py` at the head commit, a line that this commit changed:
+
+```bash
+cat > "$WORK/review.json" <<'JSON'
+{
+  "summary": "Reformats one assertion onto a single line; behaviour is unchanged.",
+  "no_issues_found": false,
+  "findings": [
+    {
+      "file": "tests/scripts/test_release_workflow.py",
+      "line_start": 78,
+      "line_end": 78,
+      "quote": "assert RELEASE_WORKFLOW.count(\"ref: 19ec40cdaf11871d01e99fa677cbf27225f16a37\") == 3",
+      "claim": "The test pins the recovery commit by counting how often its ref appears in the workflow text, so the expected count of 3 must be updated together with the workflow file.",
+      "severity": "nit",
+      "severity_reason": "Observation about coupling between a test and a workflow file; nothing here is broken.",
+      "symbols": ["RELEASE_WORKFLOW"]
+    }
+  ]
+}
+JSON
+```
+
+4. Check the review against the repository. This writes the bundle to `$WORK/evidence/job1` (the folder name becomes the job id) and signs it:
+
+```bash
+uv run hallmarked check \
+  --repo "$WORK/openminion" \
+  --base 31745dbfb9ad0294b1fbf094fb8ff95a684a841f \
+  --head 5cdbafdf6552873ad1a26ce3af9ace1560c590db \
+  --review "$WORK/review.json" \
+  --out "$WORK/evidence/job1" \
+  --key "$WORK/keys/hallmarked.key"
+```
+
+Expected output (the root hash is different on every run, because the ledger records timestamps; everything else should match):
+
+```text
+finding 0  upheld  tests/scripts/test_release_workflow.py  78-78
+passed 1  fabricated 0  unsupported 0  acceptable yes
+bundle: /tmp/hallmarked-walkthrough/evidence/job1
+root hash: <64 hex digits>
+```
+
+The exit code is 0 when the review is mechanically acceptable and 1 otherwise. Each finding gets one of four statuses: `upheld`, `misplaced` (the quote exists but at other lines, which are printed), `unsupported` and `fabricated` (the quote or file is not in the snapshot). Non-upheld findings print the failing check and why.
+
+5. Verify the bundle offline, pinning the public key:
+
+```bash
+uv run hallmarked verify "$WORK/evidence/job1" --public-key "$WORK/keys/hallmarked.pub"
+```
+
+```text
+OK  signature=pinned  reviews rechecked=1
+```
+
+6. Change one byte of the sealed review and verify again:
+
+```bash
+python3 -c "import sys; p=sys.argv[1]; b=bytearray(open(p,'rb').read()); b[5]^=1; open(p,'wb').write(bytes(b))" "$WORK/evidence/job1/reviews/w1.attempt1.json"
+uv run hallmarked verify "$WORK/evidence/job1" --public-key "$WORK/keys/hallmarked.pub"
+```
+
+```text
+manifest  reviews/w1.attempt1.json  sha256 bffbe701bd28bf70048fd6aff412466cd9fb95d568c5aafcb3f4c0919b062129 does not match listed 0da5852060da1cb0d7d4e1df32fd89e634979f29bdcea3ccc74d303a5cac2dc1
+ledger  ledger#5  reviews/w1.attempt1.json hash does not match the record's sha256
+recheck  checks/w1.attempt1.json  stored check differs from the re-run result
+```
+
+The exit code is 1 and the output names the damaged record.
+
+### Other options
+
+- `hallmarked verify BUNDLE --json` prints the full report as JSON.
+- `hallmarked verify BUNDLE --allow-unpinned` accepts a signature checked only against the key stored in the bundle (the output says `signature=self_attested`). Without `--public-key` or `--allow-unpinned`, verification fails.
+- `hallmarked verify BUNDLE --public-key KEY --deep --repo PATH` also compares the bundle's snapshot (tree, identifiers, diff, stored files) with a local clone, with no network. `--deep` without `--repo` is a usage error (exit code 2).
+- Usage errors, a bad repo or revision, an existing `--out` folder and an unreadable key or review file exit with code 2 and a one-line message.
+- `hallmarked keygen` refuses to overwrite existing key files (exit code 2).
+
+## Bundle layout
+
+```
+job.json                      job id, checks version, rubric and its hash, target repo and revisions
+snapshot/meta.json            resolved base and head SHAs, changed line ranges
+snapshot/pr.diff              the diff that was reviewed
+snapshot/tree.txt             file list at head
+snapshot/identifiers.txt.gz   identifiers found in the snapshot (used for the symbol check)
+snapshot/files/<path>         text of each file a finding refers to
+reviews/<worker>.attemptN.json  the review text exactly as sealed
+checks/<worker>.attemptN.json   the recorded result of the mechanical checks
+ledger.jsonl                  hash-chained log of every record written
+manifest.json                 file hashes, ledger head, root hash, signature, public key
+```
+
+## What `verify` proves
+
+`verify` re-reads the bundle and checks, in order: every file matches the hash in the manifest and nothing extra is present; the ledger hash chain is intact; the Ed25519 signature over the root hash is valid, and with `--public-key` it was made by the key you pinned; and for every sealed review, re-running the mechanical checks on the bundle's own snapshot gives byte-for-byte the stored result. So a finding's status cannot be changed, and a review cannot be swapped, without verification failing.
+
+The stated limit: whoever holds the signing key can rewrite a whole bundle, rebuild the chain and sign it again. Pinning the public key tells you who signed, not that the signer was honest. The second anchor is committed git history: commit the bundle (and the public key) and later changes show up as history. `--deep` additionally ties the snapshot to a repository you have on disk.
+
+## Development
+
+```bash
+uv sync
+uv run pytest -v
+```
+
+Tests build real throwaway git repositories; there are no mocks of git, no network access and no model calls. CI runs the suite on Python 3.11 and 3.12.
+
+Licence: Apache-2.0.
