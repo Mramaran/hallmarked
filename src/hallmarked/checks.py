@@ -18,6 +18,8 @@ def locate_quote(lines: list[str], quote: str, max_window: int) -> tuple[int, in
     q = normalize(quote)
     if not q:
         return None
+    if q not in normalize(" ".join(lines)):
+        return None
     for start in range(len(lines)):
         for end in range(start, min(len(lines), start + max_window)):
             if q in normalize(" ".join(lines[start:end + 1])):

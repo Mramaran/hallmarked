@@ -189,3 +189,31 @@ def test_no_issues_with_findings_review_is_sealed_checked_and_verifies(tmp_path,
     assert rep.ok, rep.failures
     chk = json.loads((root / "checks/w1.attempt1.json").read_text())
     assert chk["schema_valid"] is False and "no_issues_found" in chk["schema_error"]
+
+
+def test_manifest_with_escaping_keys_fails_manifest_and_reads_nothing_outside(closed_bundle, tmp_path):
+    import json
+    root, pub, _ = closed_bundle
+    outside = tmp_path / "x"; outside.write_text("secret")
+    m = root / "manifest.json"; data = json.loads(m.read_text())
+    data["files"]["../x"] = "0" * 64
+    data["files"][str(outside)] = "0" * 64
+    m.write_text(json.dumps(data))
+    rep = verify_bundle(root, pub)
+    assert "manifest" in stages(rep) and not rep.ok
+    assert outside.read_text() == "secret"
+    details = " ".join(f.detail for f in rep.failures if f.stage == "manifest")
+    assert "../x" in " ".join(f.record for f in rep.failures)
+
+
+def test_pinned_verify_fails_when_embedded_key_differs(closed_bundle):
+    import base64
+    import json
+    from hallmarked.signing import generate_keypair
+    root, pub, _ = closed_bundle
+    m = root / "manifest.json"; data = json.loads(m.read_text())
+    data["public_key"] = base64.b64encode(generate_keypair()[1]).decode("ascii")
+    m.write_text(json.dumps(data))
+    rep = verify_bundle(root, pub)
+    assert stages(rep) == ["signature"]
+    assert "embedded public_key differs" in rep.failures[0].detail

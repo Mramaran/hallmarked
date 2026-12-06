@@ -6,7 +6,7 @@ import gzip
 import io
 import json
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from hallmarked.canon import canonical_json, sha256_file, sha256_hex
@@ -17,6 +17,7 @@ from hallmarked.snapshot import (SnapshotSource, apply_check, is_safe_path, norm
                                  patch_touched_paths)
 
 _WORKER_RE = re.compile(r"[A-Za-z0-9_-]+")
+_OWNED_PREFIXES = ("snapshot/", "reviews/", "checks/")
 _RESERVED = frozenset({"job.json", "ledger.jsonl", "manifest.json"})
 
 
@@ -118,6 +119,12 @@ class BundleWriter:
         self._live()
         if relpath in _RESERVED:
             raise ValueError(f"reserved bundle path: {relpath}")
+        if (not relpath or PurePosixPath(relpath).as_posix() != relpath
+                or any(seg in ("", ".", "..") for seg in relpath.split("/"))
+                or relpath.startswith("/") or "\\" in relpath or "\x00" in relpath):
+            raise ValueError(f"bundle path is not normalised: {relpath!r}")
+        if relpath.startswith(_OWNED_PREFIXES):
+            raise ValueError(f"bundle path is reserved for built-in records: {relpath}")
         self._write(relpath, canonical_json(obj), "record_added", {"kind": kind})
 
     def close(self, private_raw: bytes | None = None) -> str:

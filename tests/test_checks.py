@@ -92,3 +92,40 @@ def test_check_review_deterministic_and_never_raises(snap, rubric):
     assert a == b and a.checks_version == CHECKS_VERSION and a.passed == 1
     for junk in ("", "null", "[]", "{", '{"summary": 1}', "\x00", "9" * 5000):
         assert check_review(junk, snap, rubric).schema_valid is False
+
+
+def _plan_locate(lines, quote, max_window):
+    q = normalize(quote)
+    if not q:
+        return None
+    for start in range(len(lines)):
+        for end in range(start, min(len(lines), start + max_window)):
+            if q in normalize(" ".join(lines[start:end + 1])):
+                while start < end and q in normalize(" ".join(lines[start + 1:end + 1])):
+                    start += 1
+                return (start + 1, end + 1)
+    return None
+
+
+def test_fabricated_quote_on_huge_file_is_fast():
+    import time
+    lines = [f"    value_{i} = compute_{i}(x, y)  # line {i}" for i in range(5000)]
+    t = time.perf_counter()
+    assert locate_quote(lines, "this text is not anywhere in the file", 20) is None
+    assert time.perf_counter() - t < 2
+
+
+def test_locate_quote_matches_original_algorithm_property():
+    import random
+    rng = random.Random(1234)
+    words = ["a", "b", "ab", "x y", " ", "\t", "  ", "}", "foo", ""]
+    for _ in range(400):
+        lines = ["".join(rng.choice(words) for _ in range(rng.randint(0, 4))) for _ in range(rng.randint(0, 7))]
+        text = "\n".join(lines)
+        if text and rng.random() < 0.7:
+            i = rng.randrange(len(text)); j = rng.randrange(i, len(text) + 1)
+            quote = text[i:j]
+        else:
+            quote = "".join(rng.choice(words) for _ in range(rng.randint(0, 3)))
+        mw = rng.randint(1, 5)
+        assert locate_quote(lines, quote, mw) == _plan_locate(lines, quote, mw), (lines, quote, mw)

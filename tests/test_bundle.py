@@ -264,3 +264,13 @@ def test_bundle_snapshot_refuses_symlinked_directory_escape(closed_bundle, tmp_p
         bs.read_lines("a.py")
     patch = "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-SECRET = 1\n+SECRET = 2\n"
     assert bs.patch_applies(patch) is False
+
+
+@pytest.mark.parametrize("rel", [
+    "./x.json", "a//b.json", "a/./b.json", "a/b/", "", "/abs.json", "a\\b.json", "a/../b.json",
+    "snapshot/x.json", "reviews/x.json", "checks/x.json", "job.json", "ledger.jsonl", "manifest.json",
+])
+def test_add_json_rejects_unnormalised_or_owned_paths(tmp_path, snap, rel):
+    w = BundleWriter(tmp_path / "b", JOB); w.add_snapshot(snap)
+    with pytest.raises(ValueError):
+        w.add_json(rel, {}, "thing")
