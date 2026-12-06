@@ -1,0 +1,235 @@
+"""Reviewer worker: one OS process, one OpenMinion Agent turn, one output file.
+
+    python -m hallmarked.worker SPEC_FILE
+
+The spec is JSON written by the orchestrator:
+  job_dir, worker, attempt, provider, model, repo_dir, base_sha, head_sha,
+  rubric_dir, feedback (str|null), message_file (str|null; offline test hook,
+  its text is the whole message).
+Output: <job_dir>/out/<worker>.attempt<n>.json with worker, attempt, reply,
+error, stats, run_id, elapsed_s, openminion_version. Exit 0 when a reply was
+written, 1 when an error was written.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from importlib import metadata
+from pathlib import Path
+from typing import Any
+
+from hallmarked.findings import FindingsLog, scrub
+
+MARKER = ".hallmarked-prepared.json"
+SKILL_MESSAGE = ("Use the hallmarked-code-review skill to review the pull request in this snapshot. "
+                 "Use the snapshot tools to read changed files and diffs. Reply with only the review JSON.")
+_CLI_TIMEOUT_S = 600
+_ERR_TAIL = 1500
+
+
+class WorkerSetupError(RuntimeError):
+    pass
+
+
+def _cli() -> str:
+    return os.path.join(os.path.dirname(sys.executable), "openminion")
+
+
+def _skill_name(text: str) -> str:
+    m = re.match(r"---\s*\n(.*?)\n---", text, re.S)
+    if m:
+        for line in m.group(1).splitlines():
+            if line.startswith("name:"):
+                return line.split(":", 1)[1].strip().strip("'\"")
+    raise WorkerSetupError("rubric SKILL.md has no `name:` in its front matter")
+
+
+def _run_cli(home: Path, log: FindingsLog, block: str, operation: str, provider: str, model: str,
+             args: list[str]) -> str:
+    env = {**os.environ, "OPENMINION_HOME": str(home)}
+    argv = [_cli(), *args]
+    with log.call(block, operation, provider, model) as rec:
+        try:
+            done = subprocess.run(argv, env=env, capture_output=True, text=True,
+                                  timeout=_CLI_TIMEOUT_S, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise WorkerSetupError(scrub(f"openminion {operation} failed to run: "
+                                         f"{type(exc).__name__}: {exc}")[-_ERR_TAIL:]) from exc
+        rec["exit_code"] = done.returncode
+        if done.returncode != 0:
+            tail = scrub((done.stderr or done.stdout or "").strip())[-_ERR_TAIL:]
+            raise WorkerSetupError(f"openminion {operation} exited {done.returncode}: {tail}")
+    return done.stdout
+
+
+def _json_out(stdout: str, operation: str) -> dict:
+    try:
+        data = json.loads(stdout)
+    except ValueError as exc:
+        raise WorkerSetupError(f"openminion {operation} did not print JSON: "
+                               f"{scrub(stdout.strip())[-300:]}") from exc
+    if not isinstance(data, dict):
+        raise WorkerSetupError(f"openminion {operation} printed a non-object JSON value")
+    return data
+
+
+def _read_marker(home: Path) -> dict:
+    try:
+        data = json.loads((home / MARKER).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def prepare_home(home: Path, provider: str, model: str, rubric_dir: Path,
+                 log: FindingsLog | None = None) -> None:
+    """Idempotent: config init, provider setup (not for echo) and skill ingest/admit, once per home."""
+    home = Path(home)
+    home.mkdir(parents=True, exist_ok=True)
+    log = log or FindingsLog(home / "setup-findings.jsonl")
+    skill_text = (Path(rubric_dir) / "SKILL.md").read_text(encoding="utf-8")
+    skill_sha = hashlib.sha256(skill_text.encode("utf-8")).hexdigest()
+    marker = _read_marker(home)
+    run = lambda block, op, args: _run_cli(home, log, block, op, provider, model, args)  # noqa: E731
+
+    if not (home / ".openminion" / "agents.json").is_file():
+        run("setup", "config init", ["config", "init"])
+        marker = {}  # a fresh config invalidates any stale marker
+    if provider != "echo" and not (marker.get("provider") == provider and marker.get("model") == model):
+        run("setup", "setup", ["setup", "--no-chat", "--provider", provider, "--model", model])
+        marker = {"provider": provider, "model": model}
+        _write_marker(home, marker)
+    if marker.get("skill_sha256") == skill_sha and marker.get("skill_version_hash"):
+        return
+
+    name = _skill_name(skill_text)
+    src = home / "skills-src" / name / "SKILL.md"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_text(skill_text, encoding="utf-8")
+    info = _json_out(run("skills", "skill ingest", ["skill", "ingest", "--file", str(src),
+                                                    "--scope", "global", "--trust", "trusted_local"]),
+                     "skill ingest")
+    skill_id, version_hash = info.get("skill_id"), info.get("version_hash")
+    if not info.get("ok") or not skill_id or not version_hash:
+        raise WorkerSetupError(f"skill ingest gave no skill_id/version_hash: {scrub(json.dumps(info))[:300]}")
+    run("skills", "skill admit", [
+        "skill", "admit", "--skill-id", skill_id, "--version-hash", version_hash,
+        "--expected-active-version-hash", marker.get("skill_version_hash") or "none",
+        "--target-status", "verified", "--reason", "hallmarked rubric",
+        "--verification-check", "manual_review", "--verification-result", "passed",
+        "--verification-evidence-ref", f"rubric-sha256:{skill_sha}"])
+    _write_marker(home, {"provider": provider if provider != "echo" else marker.get("provider", provider),
+                         "model": model if provider != "echo" else marker.get("model", model),
+                         "skill_id": skill_id, "skill_version_hash": version_hash,
+                         "skill_sha256": skill_sha})
+
+
+def _write_marker(home: Path, data: dict) -> None:
+    (home / MARKER).write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def _openminion_version() -> str:
+    try:
+        return metadata.version("openminion")
+    except metadata.PackageNotFoundError:
+        return "unknown"
+
+
+def _plain(obj: Any) -> Any:
+    """JSON-safe copy of result.stats (a dict or an object)."""
+    if hasattr(obj, "model_dump"):
+        obj = obj.model_dump()
+    elif hasattr(obj, "__dict__") and not isinstance(obj, dict):
+        obj = vars(obj)
+    return json.loads(json.dumps(obj, default=str))
+
+
+def _write_out(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def build_message(feedback: str | None, message_file: str | None) -> str:
+    if message_file:
+        return Path(message_file).read_text(encoding="utf-8")
+    return SKILL_MESSAGE + (f"\n\n{feedback}" if feedback else "")
+
+
+def run_spec(spec: dict, record: dict) -> None:
+    job_dir = Path(spec["job_dir"])
+    worker, attempt = spec["worker"], int(spec["attempt"])
+    provider, model = spec["provider"], spec["model"]
+    home = job_dir / "homes" / worker
+    home.mkdir(parents=True, exist_ok=True)
+    os.environ["OPENMINION_HOME"] = str(home)
+    log = FindingsLog(job_dir / "findings" / f"{worker}.jsonl")
+
+    prepare_home(home, provider, model, Path(spec["rubric_dir"]), log=log)
+
+    from hallmarked.snapshot import GitSnapshot
+    from hallmarked.tools import build_agent_tools
+
+    src = GitSnapshot(Path(spec["repo_dir"]), spec["base_sha"], spec["head_sha"])
+    skill_text = (Path(spec["rubric_dir"]) / "SKILL.md").read_text(encoding="utf-8")
+    feedback = spec.get("feedback")
+    instructions = skill_text + (f"\n\n## Feedback on your previous attempt\n\n{feedback}" if feedback else "")
+    message = build_message(feedback, spec.get("message_file"))
+    session_id = f"{job_dir.name}-{worker}"
+
+    with log.call("agent", "construct", provider, model):
+        from openminion import Agent
+        agent = Agent(instructions=instructions, tools=build_agent_tools(src), session_id=session_id)
+    try:
+        with log.call("agent", "run", provider, model) as rec:
+            result = agent.run(message, session_id=session_id)
+            rec["run_id"] = getattr(result, "run_id", None)
+            record["reply"] = result.text if isinstance(result.text, str) else str(result.text)
+            record["run_id"] = None if getattr(result, "run_id", None) is None else str(result.run_id)
+            record["stats"] = _plain(getattr(result, "stats", None) or {})
+            rec["tokens"] = record["stats"] if isinstance(record["stats"], dict) else None
+    finally:
+        with log.call("agent", "close", provider, model):
+            agent.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    t0 = time.perf_counter()
+    record: dict[str, Any] = {"worker": None, "attempt": None, "reply": None, "error": None,
+                              "stats": {}, "run_id": None, "elapsed_s": 0.0,
+                              "openminion_version": _openminion_version()}
+    out_path: Path | None = None
+    spec: dict = {}
+    try:
+        if len(argv) != 1:
+            raise WorkerSetupError("usage: python -m hallmarked.worker SPEC_FILE")
+        spec = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
+        record["worker"], record["attempt"] = spec["worker"], int(spec["attempt"])
+        out_path = Path(spec["job_dir"]) / "out" / f"{spec['worker']}.attempt{int(spec['attempt'])}.json"
+        run_spec(spec, record)
+    except BaseException as exc:  # noqa: BLE001 - a traceback must never be the only output
+        record["reply"] = None
+        record["error"] = scrub(f"{type(exc).__name__}: {exc}")[:4000]
+    record["elapsed_s"] = round(time.perf_counter() - t0, 3)
+    if record["error"] is None and record["reply"] is None:
+        record["error"] = "agent returned no reply"
+    text = json.dumps(record, ensure_ascii=False, indent=2)
+    try:
+        if out_path is None:
+            raise OSError("no output path")
+        _write_out(out_path, record)
+    except OSError:
+        print(text, file=sys.stderr)
+        return 1
+    return 1 if record["error"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
