@@ -10,6 +10,7 @@ from typing import Callable, Optional
 import typer
 
 from hallmarked.bundle import BundleWriter
+from hallmarked.canary import CANARY_KINDS, run_canary
 from hallmarked.checks import CHECKS_VERSION, check_review
 from hallmarked.github import fetch_pr, parse_target
 from hallmarked.judging import HUMAN_DECISIONS
@@ -351,6 +352,97 @@ def review(
     typer.echo(f"bundle: {result.bundle_root}")
     typer.echo(f"root hash: {result.root_hash}")
     raise typer.Exit(_REVIEW_EXIT[result.status])
+
+
+_CANARY_EXIT = {"accepted": 0, "rejected": 0, "disputed": 0, "blocked": 3, "budget_exceeded": 4}
+
+
+def _canary_lines(scores: dict, labels: str) -> list[str]:
+    lines = []
+    if scores["kind"] == "worker":
+        for w, s in scores["workers"].items():
+            lines.append(f"{w} found {s['planted_found']}/{scores['planted']}  share {s['share_found']:.2f}  "
+                         f"false positives {s['false_positives']}{labels}")
+    elif scores["kind"] == "clean":
+        for w, s in scores["workers"].items():
+            lines.append(f"{w} {'passed' if s['passed'] else 'failed'}  "
+                         f"upheld findings {s['upheld_findings']}{labels}")
+    else:
+        for j, s in scores["judges"].items():
+            lines.append(f"{j} rejected {s['rejected']}/{s['judged']}  score {s['score']:.2f}{labels}")
+    return lines
+
+
+@app.command()
+def canary(
+    kind: str = typer.Option(..., "--kind", help="worker (planted bugs), clean (no bugs) or judge (wrong claims)."),
+    roster: Path = typer.Option(..., "--roster", help="Roster YAML file."),
+    out: Path = typer.Option(..., "--out", help="New job folder (must not exist); the bundle is written to OUT/bundle."),
+    rubric: Path = typer.Option(Path("rubrics/code-review"), "--rubric", help="Rubric folder."),
+    key: Optional[Path] = typer.Option(None, "--key", help="Private key file; signs the bundle."),
+    allow_echo: bool = typer.Option(False, "--allow-echo", help="Allow the offline echo provider (marks the job offline)."),
+    message_file: list[str] = typer.Option(
+        [], "--message-file", help="With --allow-echo, worker and clean kinds: WORKER=PATH (repeatable)."),
+    judge_message_file: list[str] = typer.Option(
+        [], "--judge-message-file", help="With --allow-echo: NAME=PATH for one judge call (see `review`)."),
+    max_model_calls: int = typer.Option(60, "--max-model-calls", min=1, help="Budget: model calls."),
+    max_tokens: int = typer.Option(400_000, "--max-tokens", min=1, help="Budget: tokens."),
+    wall_clock_s: float = typer.Option(1800, "--wall-clock-s", min=1, help="Budget: seconds."),
+    worker_timeout_s: float = typer.Option(900, "--worker-timeout-s", min=60, help="Seconds before one attempt is killed."),
+    preflight_timeout_s: float = typer.Option(600, "--preflight-timeout-s", min=1, help="Seconds for each home's doctor check."),
+) -> None:
+    """Run a canary: a known-answer job that scores workers or judges.
+
+    Exit codes: 0 the run completed (scores printed and written to canary.json in the bundle),
+    3 blocked, 4 budget exceeded, 2 usage or setup error."""
+    if kind not in CANARY_KINDS:
+        raise _die(f"--kind must be one of {', '.join(CANARY_KINDS)}")
+    if (message_file or judge_message_file) and not allow_echo:
+        raise _die("--message-file and --judge-message-file need --allow-echo")
+    if kind == "judge" and message_file:
+        raise _die("--message-file does not apply to the judge canary (the review is canned)")
+    if out.exists():
+        raise _die(f"output folder already exists: {out}")
+    try:
+        ros = load_roster(roster)
+    except Exception as e:
+        raise _die(f"cannot load roster {roster}: {_one_line(str(e))}")
+    messages = _parse_message_files(message_file, {w.id for w in ros.workers})
+    for name, paths in _parse_judge_message_files(judge_message_file).items():
+        if name in messages:
+            raise _die(f"--judge-message-file name {name!r} clashes with a worker id")
+        messages[name] = paths
+    try:
+        load_rubric(rubric)
+    except Exception as e:
+        raise _die(f"cannot load rubric {rubric}: {_one_line(str(e))}")
+    private_raw = None
+    if key is not None:
+        try:
+            private_raw = load_key(key)
+            sign(private_raw, b"hallmarked key check")
+        except Exception as e:
+            raise _die(f"cannot read private key: {e}")
+
+    budgets = Budgets(max_model_calls=max_model_calls, max_tokens=max_tokens, wall_clock_s=wall_clock_s,
+                      worker_timeout_s=worker_timeout_s, preflight_timeout_s=preflight_timeout_s)
+    try:
+        result, scores = run_canary(kind, out, ros, rubric, budgets, allow_echo=allow_echo,
+                                    private_key=private_raw, message_files=messages)
+    except Exception as e:  # noqa: BLE001 - report it, never a traceback
+        raise _die(f"canary failed: {type(e).__name__}: {_one_line(str(e))}")
+    try:
+        meta = json.loads((result.bundle_root / "job.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        meta = {}
+    labels = "".join(f" [{k}]" for k in ("offline", "reduced") if isinstance(meta, dict) and meta.get(k) is True)
+    typer.echo(f"canary: {kind}{labels}")
+    for line in _canary_lines(scores, labels) if scores else []:
+        typer.echo(line)
+    typer.echo(f"job status: {result.status}{labels}")
+    typer.echo(f"bundle: {result.bundle_root}")
+    typer.echo(f"root hash: {result.root_hash}")
+    raise typer.Exit(_CANARY_EXIT[result.status])
 
 
 @app.command()

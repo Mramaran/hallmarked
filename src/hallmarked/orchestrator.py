@@ -178,6 +178,8 @@ class _Job:
         self.model_calls = 0
         self.tokens = 0
         self.t0 = time.monotonic()
+        # called as before_close(writer, status) after result.json is written, while the bundle is still open
+        self.before_close: Callable[[BundleWriter, str], None] | None = None
 
     # -- bundle helpers ------------------------------------------------------
     def _finish(self, writer: BundleWriter, status: str, reasons: list[str],
@@ -195,16 +197,19 @@ class _Job:
             "reviews": [asdict(s) for s in self.summaries],
             "models": {w.id: w.model for w in [*self.roster.workers, *self.roster.judges]},
             **(extra or {})}, kind="result")
+        if self.before_close is not None:
+            self.before_close(writer, status)
         root_hash = writer.close(self.private_key)
         return JobResult(status=status, bundle_root=writer.root, root_hash=root_hash,
                          reviews=list(self.summaries))
 
-    def _preflight_all(self, writer: BundleWriter) -> list[str]:
+    def _preflight_all(self, writer: BundleWriter, reviewers: bool = True) -> list[str]:
         """prepare_home + preflight for every reviewer home and every judge home (homes/<id>.judge),
         at most PREPARE_THREADS at once and within each provider's concurrency limit; results are
         recorded in roster order (reviewers, then judges) so the bundle does not depend on timing."""
         max_steps = max_steps_for(self.budgets, len(self.roster.workers))
-        homes = [(w, self.job_dir / "homes" / w.id, self.rubric_dir) for w in self.roster.workers]
+        homes = ([(w, self.job_dir / "homes" / w.id, self.rubric_dir) for w in self.roster.workers]
+                 if reviewers else [])
         homes += [(j, self.judge_home(j), self.judge_skill_dir) for j in self.roster.judges]
         limits = {p: threading.Semaphore(self.roster.concurrency_for(p)) for p in {w.provider for w, _, _ in homes}}
 
@@ -518,8 +523,14 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
             allow_echo: bool = False, private_key: bytes | None = None,
             message_files: dict[str, list[Path]] | None = None,
             worker_cmd: list[str] | None = None, target: dict | None = None,
-            decide_fn: Callable[[dict], str | None] | None = None) -> JobResult:
-    """`target` is recorded as job.json's target and must hold no local paths; without it the
+            decide_fn: Callable[[dict], str | None] | None = None,
+            job_extra: dict | None = None, canned_reviews: dict[str, str] | None = None,
+            before_close: Callable[[BundleWriter, str], None] | None = None) -> JobResult:
+    """`job_extra` adds keys to job.json (e.g. {"canary": "worker"}); it cannot replace the core keys.
+    `canned_reviews` (worker id -> review text for every roster worker) replaces the reviewer
+    processes: each text is recorded as that worker's attempt 1 and only the judging phase runs
+    (the judge canary). `before_close(writer, status)` runs once the result is written and before
+    the bundle is closed. `target` is recorded as job.json's target and must hold no local paths; without it the
     repository's folder name and the snapshot's SHAs are recorded. `decide_fn` is the human gate:
     called once per disputed finding, "uphold"/"reject" settles it, anything else leaves it disputed."""
     job_dir = Path(job_dir).resolve()
@@ -529,6 +540,9 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
     verdict = check_roster(roster, allow_echo)
     job = _Job(job_dir, snapshot, roster, rubric_dir, budgets, private_key, message_files, cmd,
                offline=verdict.offline)
+    job.before_close = before_close
+    if canned_reviews is not None and {w.id for w in roster.workers} != set(canned_reviews):
+        raise ValueError("canned_reviews must have exactly one review per roster worker")
 
     reasons = list(verdict.reasons)
     if any(w.id == ORCHESTRATOR_LOG for w in roster.workers):
@@ -540,6 +554,7 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
     if not (job.judge_skill_dir / "SKILL.md").is_file():
         reasons.append(f"rubric has no judge skill ({JUDGE_SKILL_SUBDIR}/SKILL.md)")
     meta = {
+        **{k: v for k, v in (job_extra or {}).items()},
         "id": job_dir.name,
         "checks_version": CHECKS_VERSION,
         "judging_version": JUDGING_VERSION,
@@ -565,12 +580,17 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
     except (GitError, OSError) as exc:
         return job._finish(writer, "blocked", [scrub(f"snapshot failed: {exc}")[:_ERR_MAX]])
 
-    reasons = job._preflight_all(writer)
+    reasons = job._preflight_all(writer, reviewers=canned_reviews is None)
     if reasons:
         return job._finish(writer, "blocked", reasons)
 
     writer.add_snapshot(snapshot)
-    stopped_by = job._run_attempts(writer)
+    if canned_reviews is not None:
+        for w in roster.workers:
+            job._seal_and_check(writer, w.id, 1, canned_reviews[w.id], None)
+        stopped_by = None
+    else:
+        stopped_by = job._run_attempts(writer)
     if stopped_by is not None:
         return job._finish(writer, "budget_exceeded", [f"budget {stopped_by} exhausted"], stopped_by)
     reviews = [job.records[w.id] for w in roster.workers if w.id in job.records]
