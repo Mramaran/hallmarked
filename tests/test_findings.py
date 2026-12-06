@@ -142,3 +142,43 @@ def test_openminion_version_matches_installed(tmp_path):
     with log.call("b", "op", "p", "m"):
         pass
     assert lines(tmp_path / "f.jsonl")[0]["openminion_version"] == expected
+
+
+def test_secret_in_set_is_masked(tmp_path):
+    log = FindingsLog(tmp_path / "f.jsonl", secrets=["cfg-key-1"])
+    with log.call("b", "op", "p", "m") as rec:
+        rec["tokens"] = {"zzz", "cfg-key-1 here"}
+    (out,) = lines(tmp_path / "f.jsonl")
+    assert out["tokens"] == ["***  here".replace("***  ", "*** "), "zzz"]
+
+
+def test_secret_in_non_json_object_is_masked(tmp_path):
+    log = FindingsLog(tmp_path / "f.jsonl", secrets=["cfg-key-1"])
+    with log.call("b", "op", "p", "m") as rec:
+        rec["run_id"] = ValueError("bad cfg-key-1")
+    assert "cfg-key-1" not in (tmp_path / "f.jsonl").read_text()
+
+
+def test_cycle_does_not_break_logging(tmp_path):
+    log = FindingsLog(tmp_path / "f.jsonl")
+    loop: list = ["a"]
+    loop.append(loop)
+    with log.call("b", "op", "p", "m") as rec:
+        rec["tokens"] = loop
+    (out,) = lines(tmp_path / "f.jsonl")
+    assert out["tokens"] == ["a", "<cycle>"]
+
+
+def test_warning_print_failure_is_swallowed(tmp_path, monkeypatch):
+    class Dead:
+        def write(self, _):
+            raise OSError("closed")
+        def flush(self):
+            raise OSError("closed")
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    monkeypatch.setattr("sys.stderr", Dead())
+    log = FindingsLog(blocker / "sub" / "f.jsonl")
+    with pytest.raises(RuntimeError, match="real"):
+        with log.call("b", "op", "p", "m"):
+            raise RuntimeError("real")

@@ -5,7 +5,8 @@ needed; within a process, writes are serialised by a lock.
 
 Scrubbing covers every string leaf of a record (recursively) before it is
 written. Masked: values of environment variables whose names end in _API_KEY,
-_KEY, _TOKEN, _SECRET or _PASSWORD (values of 6+ characters), literal values
+_KEY, _TOKEN, _SECRET or _PASSWORD (values of 6+ characters; the _KEY
+suffix can over-mask ordinary words, which is accepted), literal values
 passed as FindingsLog(secrets=...) (any length), bearer tokens and sk- style
 keys. Not covered: secrets that appear in none of those forms (for example a
 key held only in a config file and not passed in), or transformed copies of a
@@ -45,14 +46,21 @@ def scrub(text: str, secrets: Iterable[str] = ()) -> str:
     return _PATTERNS[1].sub("***", text)
 
 
-def _scrub_leaves(obj: Any, secrets: tuple[str, ...]) -> Any:
+def _scrub_leaves(obj: Any, secrets: tuple[str, ...],
+                  _path: frozenset[int] = frozenset()) -> Any:
     if isinstance(obj, str):
         return scrub(obj, secrets)
-    if isinstance(obj, dict):
-        return {(scrub(k, secrets) if isinstance(k, str) else k):
-                _scrub_leaves(v, secrets) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_scrub_leaves(v, secrets) for v in obj]
+    if isinstance(obj, (dict, list, tuple, set, frozenset)):
+        if id(obj) in _path:
+            return "<cycle>"
+        path = _path | {id(obj)}
+        if isinstance(obj, dict):
+            return {(scrub(k, secrets) if isinstance(k, str) else k):
+                    _scrub_leaves(v, secrets, path) for k, v in obj.items()}
+        items = [_scrub_leaves(v, secrets, path) for v in obj]
+        if isinstance(obj, (set, frozenset)):
+            items.sort(key=str)
+        return items
     return obj
 
 
@@ -101,12 +109,16 @@ class FindingsLog:
             try:
                 self._append(record)
             except Exception as log_exc:  # never mask the call's own outcome
-                print(f"hallmarked findings: could not write {self.path}: "
-                      f"{type(log_exc).__name__}", file=sys.stderr)
+                try:
+                    print(f"hallmarked findings: could not write {self.path}: "
+                          f"{type(log_exc).__name__}", file=sys.stderr)
+                except (OSError, ValueError):
+                    pass
 
     def _append(self, record: dict[str, Any]) -> None:
         clean = _scrub_leaves(record, self._secrets)
-        line = json.dumps(clean, ensure_ascii=False, default=str)
+        line = json.dumps(clean, ensure_ascii=False,
+                          default=lambda o: scrub(str(o), self._secrets))
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as fh:
