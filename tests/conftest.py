@@ -84,23 +84,63 @@ def rubric():
     return load_rubric(RUBRIC_DIR)
 
 
-@pytest.fixture
-def closed_bundle(tmp_path, snap, rubric):
+def review_with(**finding_overrides) -> str:
+    """A one-finding review JSON built from finding(**overrides)."""
     import json as _json
 
+    return _json.dumps({"summary": "s", "no_issues_found": False,
+                        "findings": [finding(**finding_overrides).model_dump(mode="json")]})
+
+
+def force_status(rc, status):
+    """A copy of a ReviewCheck with every finding forced to `status` and counts made consistent."""
+    from hallmarked.models import FindingStatus
+
+    st = FindingStatus(status)
+    findings = [fc.model_copy(update={"status": st}) for fc in rc.findings]
+    n = len(findings)
+    passed = n if st in (FindingStatus.upheld, FindingStatus.misplaced) else 0
+    return rc.model_copy(update={
+        "findings": findings,
+        "fabricated": n if st is FindingStatus.fabricated else 0,
+        "unsupported": n if st is FindingStatus.unsupported else 0,
+        "passed": passed,
+        "mechanically_acceptable": rc.schema_valid and passed >= 1 and st is not FindingStatus.fabricated,
+    })
+
+
+def build_bundle(root, snap, rubric, review_json=None, override_check=None, checks_version="1",
+                 workers=("w1",)):
+    """Write and close a signed bundle with a fresh key pair; returns (root, public_raw, private_raw)."""
     from hallmarked.bundle import BundleWriter
     from hallmarked.checks import check_review
     from hallmarked.models import parse_review
     from hallmarked.signing import generate_keypair
 
     private_raw, public_raw = generate_keypair()
-    raw = _json.dumps({"summary": "s", "no_issues_found": False, "findings": [finding().model_dump(mode="json")]})
-    job = {"id": "j", "checks_version": "1", "rubric": rubric.model_dump()}
-    root = tmp_path / "bundle"
-    w = BundleWriter(root, job)
+    job = {"id": "j", "checks_version": checks_version, "rubric": rubric.model_dump()}
+    w = BundleWriter(Path(root), job)
     w.add_snapshot(snap)
-    w.seal_review("w1", 1, raw)
-    review, _ = parse_review(raw)
-    w.add_check("w1", 1, check_review(raw, snap, rubric), review, snap)
+    for i, worker in enumerate(workers):
+        if i == 0:
+            raw = review_with() if review_json is None else review_json
+        else:
+            raw = review_with(claim=f"total is computed without validation ({worker})")
+        w.seal_review(worker, 1, raw)
+        review, _ = parse_review(raw)
+        rc = check_review(raw, snap, rubric)
+        if override_check is not None:
+            rc = override_check(rc)
+        w.add_check(worker, 1, rc, review, snap)
     w.close(private_raw)
-    return root, public_raw, private_raw
+    return Path(root), public_raw, private_raw
+
+
+@pytest.fixture
+def closed_bundle(tmp_path, snap, rubric):
+    return build_bundle(tmp_path / "bundle", snap, rubric)
+
+
+@pytest.fixture
+def two_worker_bundle(tmp_path, snap, rubric):
+    return build_bundle(tmp_path / "bundle2", snap, rubric, workers=("w1", "w2"))
