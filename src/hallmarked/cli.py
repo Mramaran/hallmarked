@@ -369,7 +369,7 @@ def _canary_lines(scores: dict, labels: str) -> list[str]:
                          f"upheld findings {s['upheld_findings']}{labels}")
     else:
         for j, s in scores["judges"].items():
-            lines.append(f"{j} rejected {s['rejected']}/{s['judged']}  score {s['score']:.2f}{labels}")
+            lines.append(f"{j} rejected {s['rejected']}/{s['calls']}  score {s['score']:.2f}{labels}")
     return lines
 
 

@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 from hallmarked.bundle import BundleSnapshot
 from hallmarked.canon import canonical_json, sha256_file, sha256_hex
+from hallmarked.canary_score import CANARY_KINDS, score_canary
 from hallmarked.checks import SUPPORTED_CHECKS_VERSIONS, check_review
 from hallmarked.judging import (HUMAN_DECISIONS, SUPPORTED_JUDGING_VERSIONS, VERDICT_KEY,
                                 JudgeCall, JudgedFinding, ReviewRecord, apply_human_decision,
@@ -362,7 +363,12 @@ def _stage_judging(ctx: _Ctx) -> None:
     j = _Judging(ctx, job, version)
     j.check_replies()
     try:
+        j.check_markers()
         j.run()
+    except _Abort as a:
+        ctx.fail("judging", a.record, a.detail)
+    try:
+        j.check_canary()
     except _Abort as a:
         ctx.fail("judging", a.record, a.detail)
 
@@ -541,6 +547,51 @@ class _Judging:
                 self.fail("result.json", f"reviews: {label} recorded {_short(s)}, re-derived {_short(d)}")
 
     # -- main -------------------------------------------------------------------
+    # -- canary markers ---------------------------------------------------------
+    def check_markers(self) -> None:
+        """job.json's canary and canned_reviews markers must be well-formed and consistent."""
+        job = self.job
+        kind = job.get("canary")
+        canned = job.get("canned_reviews")
+        if "canary" in job and kind not in CANARY_KINDS:
+            self.fail("job.json", f"canary {_short(kind)} is not one of {list(CANARY_KINDS)}")
+        if not isinstance(canned, bool):
+            self.fail("job.json", f"canned_reviews {_short(canned)} is not a boolean")
+            return
+        if canned and kind != "judge":
+            self.fail("job.json", "canned_reviews is true but canary is not 'judge'")
+        if kind == "judge" and not canned:
+            self.fail("job.json", "canary is 'judge' but canned_reviews is not true")
+
+    def check_canary(self) -> None:
+        """canary.json exists exactly when job.json has a canary marker, and equals the score
+        re-derived from the bundle's own records."""
+        kind = self.job.get("canary")
+        present = "canary.json" in self.files
+        if "canary" not in self.job or kind not in CANARY_KINDS:
+            if present:
+                self.fail("canary.json", "present although job.json has no valid canary marker")
+            return
+        try:
+            status = _read_json(self.ctx.root, self.ctx.walk, "result.json").get("status")
+        except Exception:
+            return  # reported by the other checks
+        if status not in _JUDGED_STATUSES:
+            if present:
+                self.fail("canary.json", f"present although the job ended {status}")
+            return
+        if not present:
+            self.fail("canary.json", f"missing; job.json says canary {kind!r}")
+            return
+        recorded = self.read("canary.json")
+        try:
+            expected = score_canary(kind, self.ctx.root)
+        except Exception as e:
+            self.fail("canary.json", f"score could not be re-derived: {_exc(e)}")
+            return
+        if canonical_json(recorded) != canonical_json(expected):
+            self.fail("canary.json", "differs from the score re-derived from the bundle")
+
     def run(self) -> None:
         job = self.job
         try:

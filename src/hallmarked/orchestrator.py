@@ -541,6 +541,9 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
     job = _Job(job_dir, snapshot, roster, rubric_dir, budgets, private_key, message_files, cmd,
                offline=verdict.offline)
     job.before_close = before_close
+    extra = dict(job_extra or {})
+    if canned_reviews is not None and extra.get("canary") != "judge":
+        raise ValueError("canned_reviews is only allowed for the judge canary (job_extra canary='judge')")
     if canned_reviews is not None and {w.id for w in roster.workers} != set(canned_reviews):
         raise ValueError("canned_reviews must have exactly one review per roster worker")
 
@@ -553,8 +556,7 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
         reasons.append("roster has no judges")
     if not (job.judge_skill_dir / "SKILL.md").is_file():
         reasons.append(f"rubric has no judge skill ({JUDGE_SKILL_SUBDIR}/SKILL.md)")
-    meta = {
-        **{k: v for k, v in (job_extra or {}).items()},
+    core = {
         "id": job_dir.name,
         "checks_version": CHECKS_VERSION,
         "judging_version": JUDGING_VERSION,
@@ -567,7 +569,12 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
         "openminion_version": openminion_version(),
         "offline": verdict.offline,
         "reduced": verdict.reduced,
+        "canned_reviews": canned_reviews is not None,
     }
+    clash = sorted(set(extra) & set(core))
+    if clash:
+        raise ValueError(f"job_extra may not set core job.json keys: {', '.join(clash)}")
+    meta = {**extra, **core}
     writer = BundleWriter(job_dir / "bundle", meta)
     if reasons:
         return job._finish(writer, "blocked", reasons)

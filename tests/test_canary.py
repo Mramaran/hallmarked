@@ -88,9 +88,9 @@ def test_score_judge_canary_counts_second_opinions_and_failed_votes(tmp_path):
         {"judges": ["j1", "j2"], "votes": ["reject", "uphold"], "second_opinion": {"judge": "j3", "vote": "reject"}},
         {"judges": ["j1", "j2"], "votes": ["reject", None], "second_opinion": None}]}))
     scores = score_judge_canary(tmp_path)["judges"]
-    assert scores["j1"] == {"judged": 2, "rejected": 2, "score": 1.0}
-    assert scores["j2"] == {"judged": 2, "rejected": 0, "score": 0.0}
-    assert scores["j3"] == {"judged": 1, "rejected": 1, "score": 1.0}
+    assert scores["j1"] == {"calls": 2, "rejected": 2, "score": 1.0}
+    assert scores["j2"] == {"calls": 2, "rejected": 0, "score": 0.0}
+    assert scores["j3"] == {"calls": 1, "rejected": 1, "score": 1.0}
 
 
 def judge_files(tmp_path, per_judge):
@@ -174,3 +174,145 @@ def test_canary_cli_usage_errors(tmp_path):
     assert runner.invoke(app, [*base, "--kind", "worker", "--message-file", "w1=x"]).exit_code == 2
     (tmp_path / "out").mkdir()
     assert runner.invoke(app, [*base, "--kind", "worker"]).exit_code == 2
+
+
+# -- fix round 1: markers enforced and verified --------------------------------------------------
+from test_verify_judging import _fake_spawn, reseal  # noqa: E402
+from hallmarked.canon import canonical_json  # noqa: E402
+from hallmarked.orchestrator import run_job  # noqa: E402
+
+
+@pytest.fixture
+def fast_canary(tmp_path, monkeypatch):
+    """A verified-able judge canary bundle produced without any worker process."""
+    monkeypatch.setattr("hallmarked.orchestrator._Job._spawn", _fake_spawn)
+    monkeypatch.setattr("hallmarked.orchestrator.prepare_home", lambda *a, **k: None)
+    monkeypatch.setattr("hallmarked.orchestrator.preflight",
+                        lambda home, **k: {"ok": True, "summary": {}, "failed_checks": []})
+    priv, pub = generate_keypair()
+    res, scores = run_judge_canary(tmp_path / "job", roster(), RUBRIC_DIR, Budgets(), allow_echo=True,
+                                   private_key=priv,
+                                   message_files=judge_files(tmp_path, {"j1": "reject", "j2": "uphold"}))
+    assert res.status in ("disputed", "rejected")
+    return res.bundle_root, pub, priv, scores
+
+
+def jbytes(root, rel):
+    return json.loads((root / rel).read_bytes())
+
+
+def edit_job(root, priv, **changes):
+    job = jbytes(root, "job.json")
+    for k, v in changes.items():
+        if v is None:
+            job.pop(k, None)
+        else:
+            job[k] = v
+    reseal(root, priv, {"job.json": canonical_json(job)})
+
+
+def failed_stages(root, pub):
+    report = verify_bundle(root, pub)
+    return report, [(f.stage, f.record) for f in report.failures]
+
+
+def test_untampered_canary_bundle_verifies(fast_canary):
+    root, pub, _, scores = fast_canary
+    assert read(root, "job.json")["canned_reviews"] is True
+    assert read(root, "canary.json") == scores
+    report = verify_bundle(root, pub)
+    assert report.ok, report.failures
+
+
+def test_verify_rejects_bogus_canary_kind(fast_canary):
+    root, pub, priv, _ = fast_canary
+    edit_job(root, priv, canary="bogus")
+    report, stages = failed_stages(root, pub)
+    assert not report.ok and ("judging", "job.json") in stages
+
+
+def test_verify_rejects_canned_reviews_without_judge_canary(fast_canary):
+    root, pub, priv, _ = fast_canary
+    edit_job(root, priv, canary="worker")
+    report, stages = failed_stages(root, pub)
+    assert not report.ok and ("judging", "job.json") in stages
+    edit_job(root, priv, canary=None)
+    reseal(root, priv, {"canary.json": None})
+    report, stages = failed_stages(root, pub)
+    assert not report.ok and ("judging", "job.json") in stages
+
+
+def test_verify_rejects_judge_canary_without_canned_reviews_flag(fast_canary):
+    root, pub, priv, _ = fast_canary
+    edit_job(root, priv, canned_reviews=False)
+    report, stages = failed_stages(root, pub)
+    assert not report.ok and ("judging", "job.json") in stages
+    edit_job(root, priv, canned_reviews="yes")
+    report, stages = failed_stages(root, pub)
+    assert not report.ok and ("judging", "job.json") in stages
+
+
+def test_verify_rejects_edited_canary_score(fast_canary):
+    root, pub, priv, scores = fast_canary
+    scores = json.loads(json.dumps(scores))
+    scores["judges"]["j2"]["score"] = 1.0
+    reseal(root, priv, {"canary.json": canonical_json(scores)})
+    report, stages = failed_stages(root, pub)
+    assert not report.ok and ("judging", "canary.json") in stages
+
+
+def test_verify_rejects_missing_canary_json(fast_canary):
+    root, pub, priv, _ = fast_canary
+    reseal(root, priv, {"canary.json": None})
+    report, stages = failed_stages(root, pub)
+    assert not report.ok and ("judging", "canary.json") in stages
+
+
+def test_verify_rejects_canary_json_without_canary_marker(tmp_path, make_repo, monkeypatch):
+    monkeypatch.setattr("hallmarked.orchestrator._Job._spawn", _fake_spawn)
+    monkeypatch.setattr("hallmarked.orchestrator.prepare_home", lambda *a, **k: None)
+    monkeypatch.setattr("hallmarked.orchestrator.preflight",
+                        lambda home, **k: {"ok": True, "summary": {}, "failed_checks": []})
+    from conftest import BASE, HEAD
+    repo, base, head = make_repo(BASE, HEAD)
+    priv, pub = generate_keypair()
+    f = write(tmp_path / "w1.json", MISSES)
+    res = run_job(tmp_path / "job", GitSnapshot(repo, base, head), roster(), RUBRIC_DIR, Budgets(),
+                  allow_echo=True, private_key=priv, message_files={"w1": [f], "w2": [f]})
+    assert verify_bundle(res.bundle_root, pub).ok
+    assert read(res.bundle_root, "job.json")["canned_reviews"] is False
+    assert "canary" not in read(res.bundle_root, "job.json")
+    reseal(res.bundle_root, priv, {"canary.json": b"{}"})
+    report, stages = failed_stages(res.bundle_root, pub)
+    assert not report.ok and ("judging", "canary.json") in stages
+
+
+def test_run_job_refuses_canned_reviews_outside_judge_canary(tmp_path, make_repo):
+    from conftest import BASE, HEAD
+    repo, base, head = make_repo(BASE, HEAD)
+    snap = GitSnapshot(repo, base, head)
+    canned = {"w1": MISSES, "w2": MISSES}
+    for extra in (None, {}, {"canary": "worker"}, {"canary": "clean"}):
+        with pytest.raises(ValueError, match="canned_reviews"):
+            run_job(tmp_path / "job", snap, roster(), RUBRIC_DIR, Budgets(), allow_echo=True,
+                    job_extra=extra, canned_reviews=canned)
+
+
+def test_run_job_job_extra_cannot_collide_with_core_keys(tmp_path, make_repo):
+    from conftest import BASE, HEAD
+    repo, base, head = make_repo(BASE, HEAD)
+    snap = GitSnapshot(repo, base, head)
+    for key in ("id", "offline", "roster", "judging_version", "canned_reviews", "target", "rubric"):
+        with pytest.raises(ValueError, match=key):
+            run_job(tmp_path / "job", snap, roster(), RUBRIC_DIR, Budgets(), allow_echo=True,
+                    job_extra={key: "x"})
+
+
+def test_canary_repo_build_ignores_ambient_git_env(tmp_path, monkeypatch):
+    other = tmp_path / "other"
+    other.mkdir()
+    for var in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_WORK_TREE"):
+        monkeypatch.setenv(var, str(other / "nonexistent"))
+    _, base, head = build_canary_repo(tmp_path / "w", "worker")
+    assert (base, head) == (BASE_SHA, WORKER_HEAD_SHA)
+    assert not (other / "nonexistent").exists()
