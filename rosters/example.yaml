@@ -1,0 +1,6 @@
+# Offline example: runs with `--allow-echo` and one `--message-file WORKER=PATH` per worker.
+# The echo provider makes no model calls. For a live run use real providers instead, with at
+# least two different models on two different providers (keys come from environment variables).
+workers:
+  - {id: w1, provider: echo, model: echo-a}
+  - {id: w2, provider: echo, model: echo-b}

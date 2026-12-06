@@ -2,16 +2,16 @@
 
 **Goal:** Hallmarked runs several independent agent reviewers on a pull request or issue, keeps only the findings that survive mechanical checks and a cross-model judge, and leaves an evidence bundle anyone can verify and replay.
 
-What this repository does today: it checks a review file against a local git repo with mechanical rules, writes a signed, hash-chained evidence bundle, and verifies it offline. No model calls.
+What this repository does today: it checks a review file against a local git repo with mechanical rules, writes a signed, hash-chained evidence bundle, and verifies it offline. The `review` command also runs OpenMinion reviewer workers on a pinned snapshot; that path is implemented but has not been run against live providers yet.
 
 ## Status
 
 | Part | State |
 |---|---|
 | Mechanical checks, evidence bundle, offline verify | implemented |
-| Live multi-model review on OpenMinion | not yet implemented |
+| Live multi-model review on OpenMinion | implemented, not yet run live |
 
-What exists today is the model-free core: you give it a review (a JSON file) and a git repository, it checks every finding against the code, writes a signed bundle, and `verify` re-checks that bundle offline. It makes no network calls and calls no model.
+The model-free core is the part that has been exercised end to end: you give it a review (a JSON file) and a git repository, it checks every finding against the code, writes a signed bundle, and `verify` re-checks that bundle offline. It makes no network calls and calls no model.
 
 ## Install
 
@@ -113,6 +113,35 @@ recheck  checks/w1.attempt1.json  stored check differs from the re-run result
 ```
 
 The exit code is 1 and the output names the damaged record.
+
+### The `review` command
+
+`hallmarked review` runs the workers of a roster on a pinned snapshot (one OS process per worker), seals each reply, checks it mechanically, gives a worker with a failing review one revision attempt, and writes a signed bundle to `OUT/bundle`. `--out` is the job folder and must not exist. Nothing is posted to GitHub; fetching a pull request uses `git` only.
+
+Offline example with the echo roster (no model calls). The echo provider replies with the text it is given, so each worker is fed a review file; this reuses `$WORK/review.json` and the repository from the walkthrough above:
+
+```bash
+uv run hallmarked review \
+  --repo "$WORK/openminion" \
+  --base 31745dbfb9ad0294b1fbf094fb8ff95a684a841f \
+  --head 5cdbafdf6552873ad1a26ce3af9ace1560c590db \
+  --roster rosters/example.yaml --allow-echo \
+  --message-file w1="$WORK/review.json" --message-file w2="$WORK/review.json" \
+  --out "$WORK/job2" --key "$WORK/keys/hallmarked.key"
+uv run hallmarked verify "$WORK/job2/bundle" --public-key "$WORK/keys/hallmarked.pub"
+```
+
+The first output line is `OFFLINE (echo) run`; the job is also marked offline in `job.json`. Then come one line per review (`worker attempt status passed/fabricated/unsupported`), the job status, the bundle path and the root hash. `--allow-echo` is the only way echo workers run, and `--message-file WORKER=PATH` (repeatable, attempt 1 only) is rejected without it. Without `--allow-echo` an echo roster ends `blocked`, with a bundle that says why.
+
+Live form, for a roster with at least two different models on two different providers (provider keys come from environment variables):
+
+```bash
+uv run hallmarked review --pr openminion/openminion#123 --roster my-roster.yaml --out jobs/pr123 --key keys/hallmarked.key
+```
+
+Exit codes: 0 `accepted` (at least one review is mechanically acceptable), 1 `rejected`, 3 `blocked` (roster rules or a preflight failed; no worker turn ran), 4 `budget_exceeded`, 2 usage or setup errors. Budgets: `--max-model-calls`, `--max-tokens`, `--wall-clock-s`. If the orchestrator itself fails unexpectedly, the command prints one `job failed: ...` line and exits 2; the bundle is then incomplete and will not verify.
+
+Limitation: with `--pr`, the base is the remote's default branch unless you pass `--base-branch NAME`. A PR into another branch (a release or stacked branch) reviewed without it would include commits that are not part of the PR. `--base-branch` is only valid with `--pr`. PR clones are cached in `~/.cache/hallmarked/repos/OWNER__REPO` (change with `--cache`), never inside the job folder.
 
 ### Other options
 

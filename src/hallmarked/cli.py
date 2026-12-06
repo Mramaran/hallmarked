@@ -1,4 +1,4 @@
-"""Command line interface: keygen, check, verify."""
+"""Command line interface: keygen, check, review, verify."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -8,7 +8,10 @@ import typer
 
 from hallmarked.bundle import BundleWriter
 from hallmarked.checks import CHECKS_VERSION, check_review
+from hallmarked.github import fetch_pr, parse_target
 from hallmarked.models import FindingStatus, parse_review
+from hallmarked.orchestrator import Budgets, run_job
+from hallmarked.roster import check_roster, load_roster
 from hallmarked.rubric import load_rubric, rubric_hash
 from hallmarked.signing import load_key, sign, write_keypair
 from hallmarked.snapshot import GitSnapshot
@@ -117,6 +120,121 @@ def check(
     typer.echo(f"bundle: {out}")
     typer.echo(f"root hash: {root_hash}")
     raise typer.Exit(0 if result.mechanically_acceptable else 1)
+
+
+_REVIEW_EXIT = {"accepted": 0, "rejected": 1, "blocked": 3, "budget_exceeded": 4}
+
+
+def _parse_message_files(values: list[str], worker_ids: set[str]) -> dict[str, list[Path]]:
+    out: dict[str, list[Path]] = {}
+    for item in values:
+        name, sep, path = item.partition("=")
+        if not sep or not name or not path:
+            raise _die(f"--message-file expects WORKER=PATH, got {item!r}")
+        if name not in worker_ids:
+            raise _die(f"--message-file names unknown worker {name!r}")
+        if name in out:
+            raise _die(f"--message-file given twice for worker {name!r} (attempt 1 only)")
+        if not Path(path).is_file():
+            raise _die(f"--message-file {path}: not a readable file")
+        out[name] = [Path(path)]
+    return out
+
+
+@app.command()
+def review(
+    pr: Optional[str] = typer.Option(None, "--pr", help="GitHub pull request as OWNER/REPO#N (fetched with git only)."),
+    repo: Optional[Path] = typer.Option(None, "--repo", help="Path to a local git repository (with --base and --head)."),
+    base: Optional[str] = typer.Option(None, "--base", help="Base revision (merge base with --head is used)."),
+    head: Optional[str] = typer.Option(None, "--head", help="Head revision."),
+    base_branch: Optional[str] = typer.Option(
+        None, "--base-branch",
+        help="Only with --pr: the branch the PR targets. Without it the remote's default branch is assumed "
+             "to be the base, which is wrong for PRs into release or stacked branches."),
+    cache: Optional[Path] = typer.Option(
+        None, "--cache", help="Only with --pr: clone cache folder (default ~/.cache/hallmarked/repos/OWNER__REPO)."),
+    roster: Path = typer.Option(..., "--roster", help="Roster YAML file (see rosters/example.yaml)."),
+    rubric: Path = typer.Option(Path("rubrics/code-review"), "--rubric", help="Rubric folder."),
+    out: Path = typer.Option(..., "--out", help="New job folder (must not exist); the bundle is written to OUT/bundle."),
+    key: Optional[Path] = typer.Option(None, "--key", help="Private key file; signs the bundle."),
+    allow_echo: bool = typer.Option(False, "--allow-echo", help="Allow the offline echo provider (marks the job offline)."),
+    message_file: list[str] = typer.Option(
+        [], "--message-file", help="With --allow-echo: WORKER=PATH, the text an echo worker sends on attempt 1 (repeatable)."),
+    max_model_calls: int = typer.Option(60, "--max-model-calls", min=1, help="Budget: model calls."),
+    max_tokens: int = typer.Option(400_000, "--max-tokens", min=1, help="Budget: tokens."),
+    wall_clock_s: float = typer.Option(1800, "--wall-clock-s", min=1, help="Budget: seconds."),
+) -> None:
+    """Run reviewer workers on a pinned snapshot, check their reviews, write a signed bundle.
+
+    Exit codes: 0 accepted, 1 rejected, 3 blocked, 4 budget exceeded, 2 usage or setup error."""
+    if pr is not None and (repo is not None or base is not None or head is not None):
+        raise _die("use either --pr or --repo/--base/--head, not both")
+    if pr is None and (repo is None or base is None or head is None):
+        raise _die("give --pr OWNER/REPO#N, or all of --repo, --base and --head")
+    if pr is None and (base_branch is not None or cache is not None):
+        raise _die("--base-branch and --cache are only valid with --pr")
+    if message_file and not allow_echo:
+        raise _die("--message-file needs --allow-echo")
+    if out.exists():
+        raise _die(f"output folder already exists: {out}")
+    try:
+        ros = load_roster(roster)
+    except Exception as e:
+        raise _die(f"cannot load roster {roster}: {_one_line(str(e))}")
+    messages = _parse_message_files(message_file, {w.id for w in ros.workers})
+    try:
+        load_rubric(rubric)
+    except Exception as e:
+        raise _die(f"cannot load rubric {rubric}: {_one_line(str(e))}")
+    private_raw = None
+    if key is not None:
+        try:
+            private_raw = load_key(key)
+            sign(private_raw, b"hallmarked key check")
+        except Exception as e:
+            raise _die(f"cannot read private key: {e}")
+
+    if pr is not None:
+        try:
+            remote_url, number = parse_target(pr)
+        except ValueError as e:
+            raise _die(str(e))
+        cache_dir = cache if cache is not None else (
+            Path.home() / ".cache" / "hallmarked" / "repos" / "__".join(remote_url.split("/")[-2:]))
+        try:
+            repo, base, head = fetch_pr(remote_url, number, cache_dir, base_branch)
+        except Exception as e:
+            raise _die(f"cannot fetch {pr}: {_one_line(str(e))}")
+    try:
+        snap = GitSnapshot(repo, base, head)
+    except Exception as e:
+        raise _die(f"cannot snapshot {repo} ({base}..{head}): {_one_line(str(e))}")
+
+    budgets = Budgets(max_model_calls=max_model_calls, max_tokens=max_tokens, wall_clock_s=wall_clock_s)
+    if check_roster(ros, allow_echo).offline:
+        typer.echo("OFFLINE (echo) run")
+    try:
+        result = run_job(out, snap, ros, rubric, budgets, allow_echo=allow_echo,
+                         private_key=private_raw, message_files=messages)
+    except Exception as e:  # noqa: BLE001 - the bundle is left unclosed; report it, never a traceback
+        raise _die(f"job failed: {type(e).__name__}: {_one_line(str(e))} "
+                   f"(bundle at {out / 'bundle'} is incomplete and will not verify)")
+
+    for r in result.reviews:
+        if r.error:
+            state = "error"
+        elif not r.schema_valid:
+            state = "schema_invalid"
+        else:
+            state = "acceptable" if r.mechanically_acceptable else "not_acceptable"
+        line = f"{r.worker} {r.attempt} {state}  passed {r.passed}  fabricated {r.fabricated}  unsupported {r.unsupported}"
+        if r.error:
+            line += f"  ({_one_line(r.error)[:200]})"
+        typer.echo(line)
+    typer.echo(f"job status: {result.status}")
+    typer.echo(f"bundle: {result.bundle_root}")
+    typer.echo(f"root hash: {result.root_hash}")
+    raise typer.Exit(_REVIEW_EXIT[result.status])
 
 
 @app.command()
