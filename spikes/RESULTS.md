@@ -221,6 +221,6 @@ Duplicate searches: `gh issue list --repo openminion/openminion --state all --se
 | 5. Long prompts get a canned reply that then fails output validation | yes (S3 case 5: `This request is too long to start as a task: it has 13,201 characters`) | **yes: #804** ("... over 12,000 characters returns a canned 'restate the task' reply as a completed run") | none |
 | New: Ollama connection check fails for thinking models | yes, root cause with curl (S2) | none found; related #898 | `spikes/issues/ollama-thinking-connection-check.md` |
 | New: Ollama turn HTTP 500 "System message must be at the beginning" | yes (S2) | likely #483 (memory and self-awareness system segments emitted after the user turn); cause inferred, request not captured (S2) | none; S2 output could be added to #483 as a second symptom |
-| New: empty `mcp_publish.include_tools` publishes all 181 tools | yes (S6) | none found (issues and PRs) | `spikes/issues/mcp-publish-empty-include.md` (rewritten after review: policy still gates exec/write; not a security report) |
+| New: empty `mcp_publish.include_tools` publishes all 181 tools | yes (S6) | none found (issues and PRs) | `spikes/issues/mcp-publish-empty-include.md` (rewritten after review: policy still gates exec/write; not a security report); **filed as openminion/openminion#1005** (2026-12-06, user approved) |
 
-Filed with the user's yes: #1004 (output_type list). Nothing else has been filed, commented or posted; each remaining draft needs the user's explicit yes.
+Filed with the user's yes: #1004 (output_type list), #1005 (mcp_publish empty include_tools). Nothing else has been filed, commented or posted; each remaining draft needs the user's explicit yes.
