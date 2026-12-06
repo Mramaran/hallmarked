@@ -155,14 +155,18 @@ REASON_NO_SECOND = "no eligible second opinion"
 _OUTCOME = {"uphold": "upheld_by_judges", "reject": "rejected_by_judges"}
 
 
-def assign_judges(writer_model: str, judges: list[WorkerSpec]) -> tuple[WorkerSpec, WorkerSpec] | None:
-    """First two judges, in roster order, whose model differs from the writer's and whose
-    providers differ from each other; None if there is no such pair."""
+def assign_judges(writer_model: str, judges: list[WorkerSpec],
+                  allow_same_provider: bool = False) -> tuple[WorkerSpec, WorkerSpec] | None:
+    """First two judges, in roster order, whose model differs from the writer's, whose models
+    differ from each other and whose providers differ from each other (unless allow_same_provider,
+    which callers pass only for offline echo rosters); None if there is no such pair."""
     writer = normalise_model(writer_model)
     eligible = [j for j in judges if normalise_model(j.model) != writer]
     for i, first in enumerate(eligible):
         for second in eligible[i + 1:]:
-            if first.provider != second.provider:
+            if normalise_model(first.model) == normalise_model(second.model):
+                continue
+            if allow_same_provider or first.provider != second.provider:
                 return first, second
     return None
 

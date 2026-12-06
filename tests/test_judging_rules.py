@@ -174,3 +174,23 @@ def test_check_roster_live_judges_with_echo_workers_rejected():
 def test_check_roster_echo_judges_mixed_with_live_judge_rejected():
     r = roster([("a", "echo", "e1"), ("b", "echo", "e2")], [("j1", "echo", "e3"), ("j2", "openai", "m4")])
     assert not check_roster(r, allow_echo=True).ok
+
+
+def test_assign_offline_same_provider_pair_with_flag():
+    js = [spec("j1", "echo", "echo-j1"), spec("j2", "echo", "echo-j2")]
+    assert assign_judges("echo-a", js) is None
+    pair = assign_judges("echo-a", js, allow_same_provider=True)
+    assert pair is not None and [j.id for j in pair] == ["j1", "j2"]
+
+
+def test_assign_live_same_provider_still_refused_by_default():
+    js = [spec("j1", "a", "m1"), spec("j2", "a", "m2")]
+    assert assign_judges("w", js) is None
+
+
+def test_assign_same_model_judges_refused_in_all_modes():
+    js = [spec("j1", "a", "m1"), spec("j2", "b", "openai/M1")]
+    assert assign_judges("w", js) is None
+    assert assign_judges("w", js, allow_same_provider=True) is None
+    js = [spec("j1", "echo", "e"), spec("j2", "echo", "e"), spec("j3", "echo", "e3")]
+    assert [j.id for j in assign_judges("w", js, allow_same_provider=True)] == ["j1", "j3"]
