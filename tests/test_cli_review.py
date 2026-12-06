@@ -35,22 +35,36 @@ def base_args(env, out, *extra):
             "--rubric", str(RUBRIC_DIR), "--out", str(out), "--key", str(keys / "hallmarked.key"), *extra]
 
 
+def verdict_json(*indexes: int, overall: str = "uphold", questions: int = 3) -> str:
+    import json
+    result = {"uphold": "pass", "reject": "fail", "unsure": "unsure"}[overall]
+    return json.dumps({"verdicts": [
+        {"finding_index": i, "overall": overall, "criteria": [{"result": result, "reason": "r"}] * questions}
+        for i in indexes]})
+
+
 @pytest.mark.slow
 def test_offline_review_judged_and_verifies(tmp_path, env):
-    # echo judges without verdict message files (the CLI flag for them comes with the judging CLI)
-    # echo their message back, which is no verdict: every finding is disputed, exit 5
     good = tmp_path / "good.txt"
     good.write_text(review_with(), encoding="utf-8")
+    verdict = tmp_path / "verdict.txt"
+    verdict.write_text(verdict_json(0), encoding="utf-8")
     out = tmp_path / "job"
-    res = runner.invoke(app, base_args(env, out, "--allow-echo", "--message-file", f"w1={good}",
-                                       "--message-file", f"w2={good}"))
-    assert res.exit_code == 5, res.output
+    args = ["--allow-echo", "--message-file", f"w1={good}", "--message-file", f"w2={good}"]
+    for j in ("j1", "j2"):
+        for w in ("w1", "w2"):
+            args += ["--judge-message-file", f"{j}.{w}.attempt1.chunk0={verdict}"]
+    res = runner.invoke(app, base_args(env, out, *args))
+    assert res.exit_code == 0, res.output
     lines = res.output.splitlines()
     assert "OFFLINE" not in res.output
     reviews = [l for l in lines if l.startswith(("w1 1 ", "w2 1 "))]
     assert len(reviews) == 2 and all(l.endswith(" [offline]") for l in reviews)
     assert any(l.startswith("w1 1 ") and "passed 1" in l for l in lines)
-    assert "job status: disputed [offline]" in lines
+    assert "w1#0 upheld_by_judges votes=j1:uphold,j2:uphold [offline]" in lines
+    assert "w2#0 upheld_by_judges votes=j1:uphold,j2:uphold [offline]" in lines
+    assert f"final review: {out / 'bundle' / 'final_review.md'}" in lines
+    assert "job status: accepted [offline]" in lines
     job_text = (out / "bundle" / "job.json").read_text()
     assert str(tmp_path) not in job_text
     import json

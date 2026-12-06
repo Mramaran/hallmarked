@@ -131,7 +131,7 @@ uv run hallmarked review \
 uv run hallmarked verify "$WORK/job2/bundle" --public-key "$WORK/keys/hallmarked.pub"
 ```
 
-The output has one line per review (`worker attempt status passed/fabricated/unsupported`), the job status, the bundle path and the root hash. An echo job is marked offline in `job.json`, and every review line and the status line end with ` [offline]`; a roster with more worker slots than distinct models is marked reduced and gets ` [reduced]` the same way. `--allow-echo` is the only way echo workers run, and `--message-file WORKER=PATH` (repeatable, attempt 1 only) is rejected without it. Without `--allow-echo` an echo roster ends `blocked`, with a bundle that says why.
+The output has one line per review (`worker attempt status passed/fabricated/unsupported`), one line per judged finding (see Judging below), the final review path, the job status, the bundle path and the root hash. An echo job is marked offline in `job.json`, and every review line and the status line end with ` [offline]`; a roster with more worker slots than distinct models is marked reduced and gets ` [reduced]` the same way. `--allow-echo` is the only way echo workers run, and `--message-file WORKER=PATH` (repeatable, attempt 1 only) and `--judge-message-file NAME=PATH` are rejected without it. Without `--allow-echo` an echo roster ends `blocked`, with a bundle that says why.
 
 Live form, for a roster with at least two different models on two different providers (provider keys come from environment variables):
 
@@ -139,13 +139,33 @@ Live form, for a roster with at least two different models on two different prov
 uv run hallmarked review --pr openminion/openminion#123 --roster my-roster.yaml --out jobs/pr123 --key keys/hallmarked.key
 ```
 
-Exit codes: 0 `accepted` (at least one review is mechanically acceptable), 1 `rejected`, 3 `blocked` (roster rules, reading the snapshot from git, or a preflight failed; no review turn ran), 4 `budget_exceeded`, 2 usage or setup errors. Budgets: `--max-model-calls`, `--max-tokens`, `--wall-clock-s`. Each worker home's `runtime.agent_loop_max_steps` is set to `max(4, max_model_calls // (workers * max_attempts))`. `--worker-timeout-s` (default 900) kills a worker attempt; its model turn gets that minus 30 seconds (at least 30). If the orchestrator itself fails unexpectedly, the command prints one `job failed: ...` line and exits 2; it says whether a bundle was started (then incomplete and will not verify) or the job failed before the bundle was created.
+Exit codes: 0 `accepted`, 1 `rejected`, 5 `disputed`, 3 `blocked` (roster rules, reading the snapshot from git, or a preflight failed; no review turn ran), 4 `budget_exceeded`, 2 usage or setup errors. Budgets: `--max-model-calls`, `--max-tokens`, `--wall-clock-s`. Each worker home's `runtime.agent_loop_max_steps` is set to `max(4, max_model_calls // (workers * max_attempts))`. `--worker-timeout-s` (default 900) kills a worker attempt; its model turn gets that minus 30 seconds (at least 30). If the orchestrator itself fails unexpectedly, the command prints one `job failed: ...` line and exits 2; it says whether a bundle was started (then incomplete and will not verify) or the job failed before the bundle was created.
 
 Preflight cost: before any review turn, every worker home runs `openminion doctor --check-turn`, which makes one real (paid, for a live provider) model turn per worker. These turns are not counted in the budgets. `--preflight-timeout-s` (default 600) bounds each one; the Portal can be slow.
 
 Each OpenMinion process (setup, preflight, worker) gets a cleaned environment: no inherited `OPENMINION_*` variable except its own `OPENMINION_HOME`, and no credential variable of a provider other than its own (names from OpenMinion's setup catalog).
 
 Limitation: with `--pr`, the base is the remote's default branch unless you pass `--base-branch NAME`. A PR into another branch (a release or stacked branch) reviewed without it would include commits that are not part of the PR. `--base-branch` is only valid with `--pr`. PR clones are cached in `~/.cache/hallmarked/repos/OWNER__REPO` (change with `--cache`), never inside the job folder. The cache is a full clone; a cache made as a partial clone (`--filter`) is refused with a message to delete it, because a partial clone would fetch missing files from the network in the middle of a job.
+
+### Judging
+
+After the reviewers finish, every finding whose mechanical status is `upheld` or `misplaced` is judged; a judge never overturns a mechanical failure. Two judges (different models from the writer and from each other, on different providers unless the job is offline) each answer the rubric's questions per finding and give an overall verdict. They see only the finding data (file, lines, quote, claim, severity, reason, symbols), never the writer, its model or other reviews. Every reply is recorded in `replies/` and sealed in `verdicts/` before it is parsed.
+
+Verdict format: JSON `{"verdicts": [{"finding_index": N, "overall": "uphold|reject|unsure", "criteria": [{"result": "pass|fail|unsure", "reason": "..."}, ...]}]}`, one entry per finding index of the call and one criterion per rubric question. Invalid JSON, unknown or missing indexes and wrong criteria counts make that judge `unsure` for the affected findings, never a pass.
+
+Agreement rule: two judges agree when their overall values are equal and not `unsure`; the finding is then `upheld_by_judges` or `rejected_by_judges`. Otherwise a second opinion (a model that is neither judge's nor the writer's) votes, and two equal non-`unsure` votes out of three settle it. A finding is `disputed` when no two votes match, the second opinion fails, no eligible judge pair or second opinion exists, or its severity is `critical` and the voting judges are not unanimous.
+
+Human gate: with `--interactive` (stdin and stdout must be a terminal, otherwise exit code 2) each disputed finding is shown with file:lines, quote, claim, severity, the votes and why it is disputed, and you type exactly `uphold`, `reject` or `skip` (anything else asks again; end of input is `skip`). Decisions are recorded in `decisions/` and give `upheld_by_human` or `rejected_by_human`. Without `--interactive`, disputed findings stay disputed and the job exits with code 5. `verify` re-derives all of this at its `judging` stage.
+
+Output per judged finding: `WRITER#INDEX OUTCOME votes=J1:V,J2:V[,SECOND:V]` followed by the `[offline]`/`[reduced]` labels, then `final review: OUT/bundle/final_review.md`. Offline, echo judges need verdict files named by the judge call's output name, `JUDGE.WRITER.attemptN[.second].chunkK`:
+
+```bash
+uv run hallmarked review ... --allow-echo --message-file w1=review.json --message-file w2=review.json \
+  --judge-message-file j1.w1.attempt1.chunk0=verdict.json --judge-message-file j2.w1.attempt1.chunk0=verdict.json \
+  --judge-message-file j1.w2.attempt1.chunk0=verdict.json --judge-message-file j2.w2.attempt1.chunk0=verdict.json
+```
+
+Without verdict files echo judges return no verdict, every finding is disputed and the job exits 5. `rosters/example.yaml` has three echo judges (`j1`, `j2` and `j3`, the latter available as second opinion).
 
 ### Other options
 

@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import json
+import re
+import sys
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import typer
 
 from hallmarked.bundle import BundleWriter
 from hallmarked.checks import CHECKS_VERSION, check_review
 from hallmarked.github import fetch_pr, parse_target
+from hallmarked.judging import HUMAN_DECISIONS
 from hallmarked.models import FindingStatus, parse_review
 from hallmarked.orchestrator import Budgets, run_job
 from hallmarked.roster import load_roster
@@ -142,6 +145,71 @@ def _parse_message_files(values: list[str], worker_ids: set[str]) -> dict[str, l
     return out
 
 
+_JUDGE_CALL_NAME = re.compile(r"^[^.=\s]+\.[^.=\s]+\.attempt[0-9]+(\.second)?\.chunk[0-9]+$")
+
+
+def _parse_judge_message_files(values: list[str]) -> dict[str, list[Path]]:
+    out: dict[str, list[Path]] = {}
+    for item in values:
+        name, sep, path = item.partition("=")
+        if not sep or not name or not path:
+            raise _die(f"--judge-message-file expects NAME=PATH, got {item!r}")
+        if not _JUDGE_CALL_NAME.match(name):
+            raise _die(f"--judge-message-file name {name!r} is not a judge call name "
+                       "(JUDGE.WRITER.attemptN[.second].chunkK, e.g. j1.w1.attempt1.chunk0)")
+        if name in out:
+            raise _die(f"--judge-message-file given twice for {name!r}")
+        if not Path(path).is_file():
+            raise _die(f"--judge-message-file {path}: not a readable file")
+        out[name] = [Path(path)]
+    return out
+
+
+def _vote_text(judge: str, vote: str | None) -> str:
+    return f"{judge}:{vote if vote else 'unsure'}"
+
+
+def _finding_line(f: dict, labels: str) -> str:
+    votes = [_vote_text(j, v) for j, v in zip(f.get("judges") or [], f.get("votes") or [])]
+    second = f.get("second_opinion")
+    if isinstance(second, dict) and second.get("judge"):
+        votes.append(_vote_text(second["judge"], second.get("vote")))
+    return f"{f['writer']}#{f['index']} {f['outcome']} votes={','.join(votes) if votes else '-'}{labels}"
+
+
+def human_decider(read: Callable[[str], str] = input, write: Callable[[str], None] = typer.echo
+                  ) -> Callable[[dict], str | None]:
+    """The interactive human gate: shows one disputed finding, accepts exactly uphold, reject
+    or skip (anything else asks again; end of input is skip). Returns the decision or None."""
+    def decide(info: dict) -> str | None:
+        f = info["finding"]
+        write("")
+        write(f"disputed finding {info['writer']}#{info['index']} (attempt {info['attempt']}), "
+              f"severity {f['severity']}")
+        write(f"  file:   {f['file']}:{f['line_start']}-{f['line_end']}")
+        write(f"  quote:  {_one_line(f['quote'])}")
+        write(f"  claim:  {_one_line(f['claim'])}")
+        write(f"  severity reason: {_one_line(f.get('severity_reason') or '')}")
+        votes = [_vote_text(j, v) for j, v in zip(info["judges"], info["votes"])]
+        second = info.get("second_opinion")
+        if second:
+            votes.append(_vote_text(second["judge"], second["vote"]) + " (second opinion)")
+        write(f"  votes:  {', '.join(votes) if votes else 'none (no eligible judge pair)'}")
+        write(f"  why disputed: {info['reason']}")
+        while True:
+            try:
+                answer = read("decision [uphold/reject/skip]: ")
+            except EOFError:
+                return None
+            answer = answer.strip()
+            if answer in HUMAN_DECISIONS:
+                return answer
+            if answer == "skip":
+                return None
+            write("type exactly uphold, reject or skip")
+    return decide
+
+
 @app.command()
 def review(
     pr: Optional[str] = typer.Option(None, "--pr", help="GitHub pull request as OWNER/REPO#N (fetched with git only)."),
@@ -161,6 +229,15 @@ def review(
     allow_echo: bool = typer.Option(False, "--allow-echo", help="Allow the offline echo provider (marks the job offline)."),
     message_file: list[str] = typer.Option(
         [], "--message-file", help="With --allow-echo: WORKER=PATH, the text an echo worker sends on attempt 1 (repeatable)."),
+    judge_message_file: list[str] = typer.Option(
+        [], "--judge-message-file",
+        help="With --allow-echo: NAME=PATH, the text an echo judge sends for one call (repeatable). NAME is the "
+             "judge call's output name JUDGE.WRITER.attemptN[.second].chunkK, e.g. j1.w1.attempt1.chunk0 "
+             "(second opinions: j3.w1.attempt1.second.chunk0). Echo only, like --message-file."),
+    interactive: bool = typer.Option(
+        False, "--interactive",
+        help="Ask a human to settle each disputed finding (uphold, reject or skip). Needs a terminal on "
+             "stdin and stdout; without it disputed findings stay disputed (exit 5)."),
     max_model_calls: int = typer.Option(60, "--max-model-calls", min=1, help="Budget: model calls."),
     max_tokens: int = typer.Option(400_000, "--max-tokens", min=1, help="Budget: tokens."),
     wall_clock_s: float = typer.Option(1800, "--wall-clock-s", min=1, help="Budget: seconds."),
@@ -173,7 +250,8 @@ def review(
 ) -> None:
     """Run reviewer workers on a pinned snapshot, check their reviews, write a signed bundle.
 
-    Exit codes: 0 accepted, 1 rejected, 3 blocked, 4 budget exceeded, 2 usage or setup error."""
+    Exit codes: 0 accepted, 1 rejected, 3 blocked, 4 budget exceeded, 5 disputed (a finding the
+    judges could not settle and no human did), 2 usage or setup error."""
     if pr is not None and (repo is not None or base is not None or head is not None):
         raise _die("use either --pr or --repo/--base/--head, not both")
     if pr is None and (repo is None or base is None or head is None):
@@ -182,6 +260,10 @@ def review(
         raise _die("--base-branch and --cache are only valid with --pr")
     if message_file and not allow_echo:
         raise _die("--message-file needs --allow-echo")
+    if judge_message_file and not allow_echo:
+        raise _die("--judge-message-file needs --allow-echo")
+    if interactive and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise _die("--interactive needs a terminal on stdin and stdout")
     if out.exists():
         raise _die(f"output folder already exists: {out}")
     try:
@@ -189,6 +271,10 @@ def review(
     except Exception as e:
         raise _die(f"cannot load roster {roster}: {_one_line(str(e))}")
     messages = _parse_message_files(message_file, {w.id for w in ros.workers})
+    for name, paths in _parse_judge_message_files(judge_message_file).items():
+        if name in messages:
+            raise _die(f"--judge-message-file name {name!r} clashes with a worker id")
+        messages[name] = paths
     try:
         load_rubric(rubric)
     except Exception as e:
@@ -228,7 +314,8 @@ def review(
                       worker_timeout_s=worker_timeout_s, preflight_timeout_s=preflight_timeout_s)
     try:
         result = run_job(out, snap, ros, rubric, budgets, allow_echo=allow_echo,
-                         private_key=private_raw, message_files=messages, target=target)
+                         private_key=private_raw, message_files=messages, target=target,
+                         decide_fn=human_decider() if interactive else None)
     except Exception as e:  # noqa: BLE001 - the bundle is left unclosed; report it, never a traceback
         where = (f"bundle at {out / 'bundle'} is incomplete and will not verify"
                  if (out / "bundle" / "job.json").exists() else "job failed before the bundle was created")
@@ -251,6 +338,15 @@ def review(
         if r.error:
             line += f"  ({_one_line(r.error)[:200]})"
         typer.echo(line + labels)
+    try:
+        judging = json.loads((result.bundle_root / "judging.json").read_text(encoding="utf-8"))
+        judged = judging["findings"] if isinstance(judging, dict) else []
+    except (OSError, ValueError, KeyError):
+        judged = []
+    for f in judged:
+        typer.echo(_finding_line(f, labels))
+    if (result.bundle_root / "final_review.md").is_file():
+        typer.echo(f"final review: {result.bundle_root / 'final_review.md'}")
     typer.echo(f"job status: {result.status}{labels}")
     typer.echo(f"bundle: {result.bundle_root}")
     typer.echo(f"root hash: {result.root_hash}")
