@@ -13,7 +13,7 @@ from hallmarked.worker import WorkerSetupError, prepare_home
 pytestmark = pytest.mark.slow
 
 
-def run_worker(tmp_path, make_repo, provider="echo", review=None, name="w1"):
+def run_worker(tmp_path, make_repo, provider="echo", review=None, name="w1", use_message_file=True):
     repo, base, head = make_repo(BASE, HEAD)
     job = tmp_path / "job"
     job.mkdir()
@@ -21,7 +21,7 @@ def run_worker(tmp_path, make_repo, provider="echo", review=None, name="w1"):
     msg.write_text(review if review is not None else review_with(), encoding="utf-8")
     spec = {"job_dir": str(job), "worker": name, "attempt": 1, "provider": provider, "model": "m",
             "repo_dir": str(repo), "base_sha": base, "head_sha": head, "rubric_dir": str(RUBRIC_DIR),
-            "feedback": None, "message_file": str(msg)}
+            "feedback": None, "message_file": str(msg) if use_message_file else None}
     spec_file = job / "spec.json"
     spec_file.write_text(json.dumps(spec))
     done = subprocess.run([sys.executable, "-m", "hallmarked.worker", str(spec_file)],
@@ -46,10 +46,11 @@ def test_echo_reply_passes_extract_and_parse(tmp_path, make_repo):
 
 
 def test_unknown_provider_writes_error(tmp_path, make_repo):
-    job, done, out = run_worker(tmp_path, make_repo, provider="no-such-provider")
+    job, done, out = run_worker(tmp_path, make_repo, provider="no-such-provider", use_message_file=False)
     assert done.returncode == 1
     assert out["reply"] is None and out["error"]
-    assert "Traceback" not in done.stdout
+    assert "Traceback" not in done.stdout and "Traceback" not in done.stderr
+    assert "setup" in out["error"]
 
 
 def test_home_is_isolated_from_user_home(tmp_path, make_repo):
@@ -74,3 +75,67 @@ def test_prepare_home_is_idempotent_and_reports_failures(tmp_path):
     assert len(log.read_text().splitlines()) == n  # no CLI call the second time
     with pytest.raises(WorkerSetupError):
         prepare_home(tmp_path / "bad", "no-such-provider", "m", RUBRIC_DIR)
+
+
+def _active_hash(home):
+    import os
+    env = {**os.environ, "OPENMINION_HOME": str(home)}
+    done = subprocess.run([os.path.join(os.path.dirname(sys.executable), "openminion"), "skill", "list", "--json"],
+                          env=env, capture_output=True, text=True, check=True)
+    return {s["skill_id"]: s["version_hash"] for s in json.loads(done.stdout)["skills"]}
+
+
+def _marker(home):
+    return json.loads((home / ".hallmarked-prepared.json").read_text())
+
+
+def test_provider_change_keeps_skill_fields(tmp_path):
+    home = tmp_path / "home"
+    prepare_home(home, "echo", "m", RUBRIC_DIR)
+    first = _marker(home)["skill_version_hash"]
+    prepare_home(home, "ollama", "some-model", RUBRIC_DIR)
+    m = _marker(home)
+    assert m["provider"] == "ollama" and m["model"] == "some-model"
+    assert m["skill_version_hash"] == first
+    assert _active_hash(home)[m["skill_id"]] == first
+    prepare_home(home, "ollama", "other-model", RUBRIC_DIR)  # model change on a real provider
+    assert _marker(home)["model"] == "other-model"
+
+
+def test_changed_skill_is_reingested_and_admitted(tmp_path):
+    rubric = tmp_path / "rubric"
+    rubric.mkdir()
+    skill = rubric / "SKILL.md"
+    skill.write_text((RUBRIC_DIR / "SKILL.md").read_text())
+    home = tmp_path / "home"
+    prepare_home(home, "echo", "m", rubric)
+    old = _marker(home)["skill_version_hash"]
+    skill.write_text(skill.read_text() + "\nExtra rule for the test.\n")
+    prepare_home(home, "echo", "m", rubric)
+    new = _marker(home)["skill_version_hash"]
+    assert new != old
+    assert _active_hash(home)[_marker(home)["skill_id"]] == new
+
+
+def test_deleted_marker_with_existing_skill_db(tmp_path):
+    home = tmp_path / "home"
+    prepare_home(home, "echo", "m", RUBRIC_DIR)
+    first = _marker(home)["skill_version_hash"]
+    (home / ".hallmarked-prepared.json").unlink()
+    prepare_home(home, "echo", "m", RUBRIC_DIR)
+    assert _marker(home)["skill_version_hash"] == first
+
+
+def test_echo_refused_on_home_set_up_for_real_provider(tmp_path):
+    home = tmp_path / "home"
+    prepare_home(home, "ollama", "m", RUBRIC_DIR)
+    with pytest.raises(WorkerSetupError, match="echo"):
+        prepare_home(home, "echo", "m", RUBRIC_DIR)
+    assert _marker(home)["provider"] == "ollama"
+
+
+def test_message_file_rejected_for_real_provider(tmp_path, make_repo):
+    job, done, out = run_worker(tmp_path, make_repo, provider="ollama")
+    assert done.returncode == 1
+    assert out["reply"] is None and "message_file" in out["error"]
+    assert not (job / "homes" / "w1" / ".hallmarked-prepared.json").exists()  # rejected before any setup

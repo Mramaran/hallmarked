@@ -62,7 +62,7 @@ def _run_cli(home: Path, log: FindingsLog, block: str, operation: str, provider:
                                          f"{type(exc).__name__}: {exc}")[-_ERR_TAIL:]) from exc
         rec["exit_code"] = done.returncode
         if done.returncode != 0:
-            tail = scrub((done.stderr or done.stdout or "").strip())[-_ERR_TAIL:]
+            tail = scrub("\n".join(x.strip() for x in (done.stdout, done.stderr) if x and x.strip()))[-_ERR_TAIL:]
             raise WorkerSetupError(f"openminion {operation} exited {done.returncode}: {tail}")
     return done.stdout
 
@@ -88,13 +88,20 @@ def _read_marker(home: Path) -> dict:
 
 def prepare_home(home: Path, provider: str, model: str, rubric_dir: Path,
                  log: FindingsLog | None = None) -> None:
-    """Idempotent: config init, provider setup (not for echo) and skill ingest/admit, once per home."""
+    """Idempotent: config init, provider setup (not for echo) and skill ingest/admit, once per home.
+
+    The marker records only real providers (echo runs no setup), so a home first prepared
+    with echo can later be set up for a real provider; the reverse is refused.
+    """
     home = Path(home)
     home.mkdir(parents=True, exist_ok=True)
     log = log or FindingsLog(home / "setup-findings.jsonl")
     skill_text = (Path(rubric_dir) / "SKILL.md").read_text(encoding="utf-8")
     skill_sha = hashlib.sha256(skill_text.encode("utf-8")).hexdigest()
     marker = _read_marker(home)
+    if provider == "echo" and marker.get("provider"):
+        raise WorkerSetupError(f"home {home} was set up for provider {marker['provider']!r}; "
+                               "refusing to run it as 'echo' (never mix echo and live)")
     run = lambda block, op, args: _run_cli(home, log, block, op, provider, model, args)  # noqa: E731
 
     if not (home / ".openminion" / "agents.json").is_file():
@@ -102,7 +109,7 @@ def prepare_home(home: Path, provider: str, model: str, rubric_dir: Path,
         marker = {}  # a fresh config invalidates any stale marker
     if provider != "echo" and not (marker.get("provider") == provider and marker.get("model") == model):
         run("setup", "setup", ["setup", "--no-chat", "--provider", provider, "--model", model])
-        marker = {"provider": provider, "model": model}
+        marker = {**marker, "provider": provider, "model": model}
         _write_marker(home, marker)
     if marker.get("skill_sha256") == skill_sha and marker.get("skill_version_hash"):
         return
@@ -117,15 +124,17 @@ def prepare_home(home: Path, provider: str, model: str, rubric_dir: Path,
     skill_id, version_hash = info.get("skill_id"), info.get("version_hash")
     if not info.get("ok") or not skill_id or not version_hash:
         raise WorkerSetupError(f"skill ingest gave no skill_id/version_hash: {scrub(json.dumps(info))[:300]}")
-    run("skills", "skill admit", [
-        "skill", "admit", "--skill-id", skill_id, "--version-hash", version_hash,
-        "--expected-active-version-hash", marker.get("skill_version_hash") or "none",
-        "--target-status", "verified", "--reason", "hallmarked rubric",
-        "--verification-check", "manual_review", "--verification-result", "passed",
-        "--verification-evidence-ref", f"rubric-sha256:{skill_sha}"])
-    _write_marker(home, {"provider": provider if provider != "echo" else marker.get("provider", provider),
-                         "model": model if provider != "echo" else marker.get("model", model),
-                         "skill_id": skill_id, "skill_version_hash": version_hash,
+    listing = _json_out(run("skills", "skill list", ["skill", "list", "--json"]), "skill list")
+    active = next((s.get("version_hash") for s in listing.get("skills") or []
+                   if isinstance(s, dict) and s.get("skill_id") == skill_id), None)
+    if active != version_hash:
+        run("skills", "skill admit", [
+            "skill", "admit", "--skill-id", skill_id, "--version-hash", version_hash,
+            "--expected-active-version-hash", active or "none",
+            "--target-status", "verified", "--reason", "hallmarked rubric",
+            "--verification-check", "manual_review", "--verification-result", "passed",
+            "--verification-evidence-ref", f"rubric-sha256:{skill_sha}"])
+    _write_marker(home, {**marker, "skill_id": skill_id, "skill_version_hash": version_hash,
                          "skill_sha256": skill_sha})
 
 
@@ -213,6 +222,8 @@ def main(argv: list[str] | None = None) -> int:
         spec = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
         record["worker"], record["attempt"] = spec["worker"], int(spec["attempt"])
         out_path = Path(spec["job_dir"]) / "out" / f"{spec['worker']}.attempt{int(spec['attempt'])}.json"
+        if spec.get("message_file") and spec["provider"] != "echo":
+            raise WorkerSetupError("message_file is an offline test hook and is only honoured for provider 'echo'")
         run_spec(spec, record)
     except BaseException as exc:  # noqa: BLE001 - a traceback must never be the only output
         record["reply"] = None
