@@ -112,6 +112,15 @@ def parse_changed(diff: str) -> dict[str, list[tuple[int, int]]]:
     return result
 
 
+def _skip_unsafe_members(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo | None:
+    """The stdlib 'data' filter, but members it rejects (e.g. absolute or escaping
+    symlinks) are left out instead of aborting the whole extraction."""
+    try:
+        return tarfile.data_filter(member, dest)
+    except tarfile.FilterError:
+        return None
+
+
 class GitSnapshot:
     def __init__(self, repo_dir: Path, base: str, head: str):
         self.repo_dir = Path(repo_dir)
@@ -120,7 +129,8 @@ class GitSnapshot:
         self.base_sha = self._git("merge-base", base_sha, self.head_sha).decode().strip()
         self.diff = self._git(
             "-c", "diff.noprefix=false", "-c", "core.quotepath=false",
-            "diff", "--no-color", "--no-ext-diff", "-U3", self.base_sha, self.head_sha,
+            "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/",
+            "-U3", self.base_sha, self.head_sha,
         ).decode("utf-8", errors="replace")
         self._tree: frozenset[str] | None = None
 
@@ -143,7 +153,10 @@ class GitSnapshot:
     def read_lines(self, path: str) -> list[str] | None:
         if not is_safe_path(path) or path not in self.tree():
             return None
-        raw = self._git("show", f"{self.head_sha}:{path}")
+        try:
+            raw = self._git("cat-file", "blob", f"{self.head_sha}:{path}")
+        except GitError:  # gitlink (submodule) entry or undecodable name
+            return None
         return raw.decode("utf-8", errors="replace").splitlines()
 
     def changed(self) -> dict[str, list[tuple[int, int]]]:
@@ -160,7 +173,7 @@ class GitSnapshot:
             archive = self._git("archive", "--format=tar", self.head_sha)
             with tempfile.TemporaryDirectory() as tmp:
                 with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-                    tar.extractall(tmp, filter="data")
+                    tar.extractall(tmp, filter=_skip_unsafe_members)
                 done = subprocess.run(
                     ["git", "apply", "--check", "-"], input=patch.encode("utf-8", errors="replace"),
                     capture_output=True, cwd=tmp, check=False,

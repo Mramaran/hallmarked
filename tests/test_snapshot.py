@@ -93,3 +93,38 @@ def test_changed_real_rename_and_delete(make_repo):
     ch = snap.changed()
     assert "gone.py" not in ch and "old.py" not in ch
     assert ch["new.py"] == [(3, 6)]
+
+
+def test_patch_applies_with_escaping_symlinks(make_repo, tmp_path):
+    import os
+    repo, base, head = make_repo(BASE, HEAD)
+    # commit symlinks pointing outside the tree
+    os.symlink("/etc/passwd", repo / "abs_ln")
+    os.symlink("../../outside", repo / "rel_ln")
+    import subprocess
+    run = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)
+    run("add", "-A"); run("commit", "-q", "-m", "links")
+    head2 = run("rev-parse", "HEAD").stdout.decode().strip()
+    snap = GitSnapshot(repo, base, head2)
+    good = "--- a/keep.py\n+++ b/keep.py\n@@ -1 +1 @@\n-KEEP = 1\n+KEEP = 2\n"
+    assert snap.patch_applies(good) is True
+    assert snap.patch_applies(good.replace("-KEEP = 1", "-KEEP = 9")) is False
+
+
+def test_read_lines_gitlink_returns_none(make_repo):
+    import subprocess
+    repo, base, head = make_repo(BASE, HEAD)
+    run = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)
+    run("update-index", "--add", "--cacheinfo", f"160000,{head},sub")
+    run("commit", "-q", "-m", "gitlink")
+    head2 = run("rev-parse", "HEAD").stdout.decode().strip()
+    snap = GitSnapshot(repo, base, head2)
+    assert "sub" in snap.tree() and snap.read_lines("sub") is None
+
+
+def test_diff_prefix_config_cannot_empty_changed(make_repo):
+    import subprocess
+    repo, base, head = make_repo(BASE, HEAD)
+    for k, v in (("diff.srcPrefix", ""), ("diff.dstPrefix", "")):
+        subprocess.run(["git", "-C", str(repo), "config", k, v], check=True)
+    assert GitSnapshot(repo, base, head).changed()["a.py"] == [(1, 3)]
