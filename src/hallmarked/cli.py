@@ -1,6 +1,7 @@
 """Command line interface: keygen, check, review, verify."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Optional
 
@@ -11,7 +12,7 @@ from hallmarked.checks import CHECKS_VERSION, check_review
 from hallmarked.github import fetch_pr, parse_target
 from hallmarked.models import FindingStatus, parse_review
 from hallmarked.orchestrator import Budgets, run_job
-from hallmarked.roster import check_roster, load_roster
+from hallmarked.roster import load_roster
 from hallmarked.rubric import load_rubric, rubric_hash
 from hallmarked.signing import load_key, sign, write_keypair
 from hallmarked.snapshot import GitSnapshot
@@ -163,6 +164,12 @@ def review(
     max_model_calls: int = typer.Option(60, "--max-model-calls", min=1, help="Budget: model calls."),
     max_tokens: int = typer.Option(400_000, "--max-tokens", min=1, help="Budget: tokens."),
     wall_clock_s: float = typer.Option(1800, "--wall-clock-s", min=1, help="Budget: seconds."),
+    worker_timeout_s: float = typer.Option(
+        900, "--worker-timeout-s", min=60,
+        help="Seconds before one worker attempt is killed; its model turn gets this minus 30 (at least 30)."),
+    preflight_timeout_s: float = typer.Option(
+        600, "--preflight-timeout-s", min=1,
+        help="Seconds for each worker's `openminion doctor --check-turn` (one paid turn, not counted in budgets)."),
 ) -> None:
     """Run reviewer workers on a pinned snapshot, check their reviews, write a signed bundle.
 
@@ -194,6 +201,7 @@ def review(
         except Exception as e:
             raise _die(f"cannot read private key: {e}")
 
+    target: dict
     if pr is not None:
         try:
             remote_url, number = parse_target(pr)
@@ -209,16 +217,28 @@ def review(
         snap = GitSnapshot(repo, base, head)
     except Exception as e:
         raise _die(f"cannot snapshot {repo} ({base}..{head}): {_one_line(str(e))}")
+    if pr is not None:
+        target = {"remote_url": remote_url, "pr": number, "base_branch": base_branch,
+                  "base_sha": snap.base_sha, "head_sha": snap.head_sha}
+    else:  # folder name only: job.json never records a local path
+        target = {"repo": Path(repo).resolve().name, "base": base, "head": head,
+                  "base_sha": snap.base_sha, "head_sha": snap.head_sha}
 
-    budgets = Budgets(max_model_calls=max_model_calls, max_tokens=max_tokens, wall_clock_s=wall_clock_s)
-    if check_roster(ros, allow_echo).offline:
-        typer.echo("OFFLINE (echo) run")
+    budgets = Budgets(max_model_calls=max_model_calls, max_tokens=max_tokens, wall_clock_s=wall_clock_s,
+                      worker_timeout_s=worker_timeout_s, preflight_timeout_s=preflight_timeout_s)
     try:
         result = run_job(out, snap, ros, rubric, budgets, allow_echo=allow_echo,
-                         private_key=private_raw, message_files=messages)
+                         private_key=private_raw, message_files=messages, target=target)
     except Exception as e:  # noqa: BLE001 - the bundle is left unclosed; report it, never a traceback
-        raise _die(f"job failed: {type(e).__name__}: {_one_line(str(e))} "
-                   f"(bundle at {out / 'bundle'} is incomplete and will not verify)")
+        where = (f"bundle at {out / 'bundle'} is incomplete and will not verify"
+                 if (out / "bundle" / "job.json").exists() else "job failed before the bundle was created")
+        raise _die(f"job failed: {type(e).__name__}: {_one_line(str(e))} ({where})")
+
+    try:
+        meta = json.loads((result.bundle_root / "job.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        meta = {}
+    labels = "".join(f" [{k}]" for k in ("offline", "reduced") if isinstance(meta, dict) and meta.get(k) is True)
 
     for r in result.reviews:
         if r.error:
@@ -230,8 +250,8 @@ def review(
         line = f"{r.worker} {r.attempt} {state}  passed {r.passed}  fabricated {r.fabricated}  unsupported {r.unsupported}"
         if r.error:
             line += f"  ({_one_line(r.error)[:200]})"
-        typer.echo(line)
-    typer.echo(f"job status: {result.status}")
+        typer.echo(line + labels)
+    typer.echo(f"job status: {result.status}{labels}")
     typer.echo(f"bundle: {result.bundle_root}")
     typer.echo(f"root hash: {result.root_hash}")
     raise typer.Exit(_REVIEW_EXIT[result.status])

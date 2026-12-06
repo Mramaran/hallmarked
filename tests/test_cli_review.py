@@ -42,10 +42,18 @@ def test_offline_review_accepted_and_verifies(tmp_path, env):
                                        "--message-file", f"w2={good}"))
     assert res.exit_code == 0, res.output
     lines = res.output.splitlines()
-    assert lines[0] == "OFFLINE (echo) run"
+    assert "OFFLINE" not in res.output
+    reviews = [l for l in lines if l.startswith(("w1 1 ", "w2 1 "))]
+    assert len(reviews) == 2 and all(l.endswith(" [offline]") for l in reviews)
     assert any(l.startswith("w1 1 ") and "passed 1" in l for l in lines)
-    assert any(l.startswith("w2 1 ") for l in lines)
-    assert any("accepted" in l for l in lines)
+    assert "job status: accepted [offline]" in lines
+    job_text = (out / "bundle" / "job.json").read_text()
+    assert str(tmp_path) not in job_text
+    import json
+    repo, base, head = env[0], env[1], env[2]
+    target = json.loads(job_text)["target"]
+    assert target["repo"] == repo.name and target["base"] == base and target["head"] == head
+    assert target["head_sha"] == head and len(target["base_sha"]) == 40
     assert f"bundle: {out / 'bundle'}" in res.output
     assert "root hash:" in res.output
     done = hallmarked_verify(out / "bundle", env[3] / "hallmarked.pub")
@@ -56,8 +64,8 @@ def test_echo_without_flag_is_blocked_and_verifies(tmp_path, env):
     out = tmp_path / "job"
     res = runner.invoke(app, base_args(env, out))
     assert res.exit_code == 3, res.output
-    assert "blocked" in res.output
-    assert "OFFLINE" not in res.output
+    assert "job status: blocked" in res.output
+    assert "[offline]" not in res.output
     done = hallmarked_verify(out / "bundle", env[3] / "hallmarked.pub")
     assert done.returncode == 0, done.stdout + done.stderr
 
@@ -94,6 +102,53 @@ def test_unexpected_orchestrator_error_is_one_line(tmp_path, env, monkeypatch):
     out = tmp_path / "job"
     res = runner.invoke(app, base_args(env, out, "--allow-echo"))
     assert res.exit_code == 2
-    assert "job failed: RuntimeError: kaboom second line (bundle at" in res.output
-    assert "incomplete and will not verify)" in res.output
+    assert "job failed: RuntimeError: kaboom second line (job failed before the bundle was created)" in res.output
+    assert "incomplete" not in res.output
     assert "Traceback" not in res.output
+
+    def half(job_dir, *a, **k):
+        (Path(job_dir) / "bundle").mkdir(parents=True)
+        (Path(job_dir) / "bundle" / "job.json").write_text("{}")
+        raise RuntimeError("late")
+
+    monkeypatch.setattr(cli, "run_job", half)
+    out2 = tmp_path / "job2"
+    res = runner.invoke(app, base_args(env, out2, "--allow-echo"))
+    assert res.exit_code == 2
+    assert f"(bundle at {out2 / 'bundle'} is incomplete and will not verify)" in res.output
+
+
+def _capture_run_job(monkeypatch):
+    import hallmarked.cli as cli
+    seen = {}
+
+    def capture(job_dir, snap, ros, rubric, budgets, **k):
+        seen.update(budgets=budgets, **k)
+        raise RuntimeError("captured")
+
+    monkeypatch.setattr(cli, "run_job", capture)
+    return seen
+
+
+def test_timeouts_and_repo_target_passed_through(tmp_path, env, monkeypatch):
+    seen = _capture_run_job(monkeypatch)
+    res = runner.invoke(app, base_args(env, tmp_path / "job", "--allow-echo", "--worker-timeout-s", "1234",
+                                       "--preflight-timeout-s", "321"))
+    assert res.exit_code == 2 and "captured" in res.output
+    assert seen["budgets"].worker_timeout_s == 1234 and seen["budgets"].preflight_timeout_s == 321
+    repo, base, head = env[0], env[1], env[2]
+    assert seen["target"]["repo"] == repo.name and seen["target"]["base"] == base
+    assert seen["target"]["head_sha"] == head
+
+
+def test_pr_target_passed_through(tmp_path, env, monkeypatch):
+    import hallmarked.cli as cli
+    repo, base, head = env[0], env[1], env[2]
+    monkeypatch.setattr(cli, "fetch_pr", lambda url, n, cache, branch: (repo, base, head))
+    seen = _capture_run_job(monkeypatch)
+    res = runner.invoke(app, ["review", "--pr", "acme/widget#7", "--base-branch", "release",
+                              "--cache", str(tmp_path / "cache"), "--roster", str(env[4]),
+                              "--rubric", str(RUBRIC_DIR), "--out", str(tmp_path / "job"), "--allow-echo"])
+    assert res.exit_code == 2 and "captured" in res.output
+    assert seen["target"] == {"remote_url": "https://github.com/acme/widget", "pr": 7, "base_branch": "release",
+                              "base_sha": base, "head_sha": head}
