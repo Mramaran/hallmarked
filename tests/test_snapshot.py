@@ -49,7 +49,7 @@ def test_patch_applies_never_raises_on_garbage(make_repo):
     assert snap.patch_applies("--- a/../x\n+++ b/../x\n@@ -1 +1 @@\n-a\n+b\n") is False
 
 
-@pytest.mark.parametrize("p", ["", "/abs", "a/../b", "..", "a\\b", "a\x00b"])
+@pytest.mark.parametrize("p", ["", "/abs", "a/../b", "..", "a\\b", "a\x00b", "a\nb", "a\rb", "a\x7fb", "a\x1fb"])
 def test_unsafe_paths(p):
     assert is_safe_path(p) is False
 

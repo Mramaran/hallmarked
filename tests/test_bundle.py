@@ -12,7 +12,7 @@ from hallmarked.checks import check_review
 from hallmarked.ledger import check_chain, read_ledger
 from hallmarked.models import ReviewCheck, parse_review
 from hallmarked.signing import generate_keypair, load_key, sign, verify_signature, write_keypair
-from hallmarked.snapshot import GitSnapshot
+from hallmarked.snapshot import GitSnapshot, is_safe_path
 
 JOB = {"id": "j", "checks_version": "1"}
 
@@ -206,3 +206,24 @@ def test_add_json(tmp_path, snap):
     rec = [r for r in read_ledger(tmp_path / "b/ledger.jsonl") if r["path"] == "extra/x.json"]
     assert len(rec) == 1 and rec[0]["kind"] == "record_added"
     assert json.loads((tmp_path / "b/extra/x.json").read_text()) == {"k": 1}
+
+
+def test_patch_check_parity_crlf_and_garbage(tmp_path, make_repo, rubric):
+    repo, base, head = make_repo(BASE, HEAD)
+    snap = GitSnapshot(repo, base, head)
+    lf_patch = "--- a/crlf.txt\n+++ b/crlf.txt\n@@ -1,2 +1,2 @@\n first line\n-second line\n+2nd line\n"
+    raw = _raw(finding(file="crlf.txt", quote="second line", line_start=2, line_end=2,
+                       symbols=[], outside_diff=True, suggested_patch=lf_patch))
+    w = BundleWriter(tmp_path / "b", JOB); w.add_snapshot(snap); w.seal_review("w1", 1, raw)
+    w.add_check("w1", 1, check_review(raw, snap, rubric), parse_review(raw)[0], snap); w.close()
+    bs = BundleSnapshot(tmp_path / "b")
+    assert snap.patch_applies(lf_patch) is bs.patch_applies(lf_patch) is True
+    for junk in ("", "garbage\x00\xff", "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+y\n"):
+        assert snap.patch_applies(junk) is bs.patch_applies(junk) is False
+
+
+def test_unsafe_tree_paths_do_not_corrupt_tree_txt(tmp_path, make_repo):
+    repo, base, head = make_repo(BASE, {**HEAD, "x\ny": "z\n"})
+    snap = GitSnapshot(repo, base, head)
+    w = BundleWriter(tmp_path / "b", JOB); w.add_snapshot(snap); w.close()
+    assert not any(not is_safe_path(p) for p in BundleSnapshot(tmp_path / "b").tree())

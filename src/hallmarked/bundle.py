@@ -6,8 +6,6 @@ import gzip
 import io
 import json
 import re
-import subprocess
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -15,25 +13,11 @@ from hallmarked.canon import canonical_json, sha256_file, sha256_hex
 from hallmarked.ledger import Ledger
 from hallmarked.models import Review, ReviewCheck
 from hallmarked.signing import public_from_private, sign
-from hallmarked.snapshot import SnapshotSource, is_safe_path, patch_paths
+from hallmarked.snapshot import (SnapshotSource, apply_check, is_safe_path, normalized_bytes,
+                                 patch_touched_paths)
 
 _WORKER_RE = re.compile(r"[A-Za-z0-9_-]+")
 _RESERVED = frozenset({"job.json", "ledger.jsonl", "manifest.json"})
-
-
-def _old_side_paths(patch: str) -> list[str]:
-    """Paths from '--- a/<path>' lines, so deletions also get their file stored."""
-    out = []
-    for line in patch.splitlines():
-        if line.startswith("--- a/"):
-            p = line[6:].rstrip("\t")
-            if p:
-                out.append(p)
-    return out
-
-
-def _file_bytes(lines: list[str]) -> bytes:
-    return ("\n".join(lines) + "\n").encode("utf-8") if lines else b""
 
 
 class BundleWriter:
@@ -83,7 +67,7 @@ class BundleWriter:
         lines = src.read_lines(path)
         if lines is None:
             return
-        self._write(rel, _file_bytes(lines), "snapshot_file")
+        self._write(rel, normalized_bytes(lines), "snapshot_file")
 
     # -- public API --------------------------------------------------------
     def add_snapshot(self, src: SnapshotSource) -> None:
@@ -95,12 +79,12 @@ class BundleWriter:
         meta = {"base_sha": src.base_sha, "head_sha": src.head_sha, "changed": changed}
         self._write("snapshot/meta.json", canonical_json(meta), "snapshot_file")
         self._write("snapshot/pr.diff", src.diff.encode("utf-8"), "snapshot_file")
-        tree = sorted(src.tree())
-        self._write("snapshot/tree.txt", _file_bytes(tree), "snapshot_file")
+        tree = sorted(p for p in src.tree() if is_safe_path(p))
+        self._write("snapshot/tree.txt", normalized_bytes(tree), "snapshot_file")
         idents = sorted(src.identifiers())
         buf = io.BytesIO()
         with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0, filename="") as gz:
-            gz.write(_file_bytes(idents))
+            gz.write(normalized_bytes(idents))
         self._write("snapshot/identifiers.txt.gz", buf.getvalue(), "snapshot_file")
 
     def seal_review(self, worker: str, attempt: int, raw_text: str) -> str:
@@ -122,7 +106,7 @@ class BundleWriter:
             for f in review.findings:
                 self._store_file(src, f.file)
                 if f.suggested_patch:
-                    for p in [*patch_paths(f.suggested_patch), *_old_side_paths(f.suggested_patch)]:
+                    for p in patch_touched_paths(f.suggested_patch):
                         self._store_file(src, p)
         self._write(f"checks/{worker}.attempt{attempt}.json",
                     canonical_json(check.model_dump(mode="json")), "check_recorded")
@@ -194,19 +178,11 @@ class BundleSnapshot:
 
     def patch_applies(self, patch: str) -> bool:
         try:
-            if not all(is_safe_path(p) for p in patch_paths(patch)):
-                return False
-            files_root = self.root / "snapshot" / "files"
-            with tempfile.TemporaryDirectory() as tmp:
-                if files_root.is_dir():
-                    for src in files_root.rglob("*"):
-                        if src.is_file() and not src.is_symlink():
-                            dest = Path(tmp) / src.relative_to(files_root)
-                            dest.parent.mkdir(parents=True, exist_ok=True)
-                            dest.write_bytes(src.read_bytes())
-                done = subprocess.run(["git", "apply", "--check", "-"],
-                                      input=patch.encode("utf-8", errors="replace"),
-                                      capture_output=True, cwd=tmp, check=False)
-            return done.returncode == 0
+            files: dict[str, bytes] = {}
+            for p in patch_touched_paths(patch):
+                f = self.root / "snapshot" / "files" / p
+                if p in self._tree and f.is_file() and not f.is_symlink():
+                    files[p] = f.read_bytes()
+            return apply_check(files, patch)
         except (OSError, ValueError):
             return False

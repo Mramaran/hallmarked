@@ -1,10 +1,8 @@
 """Read-only view of a git repository at a fixed head commit."""
 from __future__ import annotations
 
-import io
 import re
 import subprocess
-import tarfile
 import tempfile
 from pathlib import Path
 from typing import Protocol
@@ -33,6 +31,8 @@ class GitError(RuntimeError):
 
 def is_safe_path(path: str) -> bool:
     if not path or path.startswith("/") or "\\" in path or "\x00" in path:
+        return False
+    if any(ord(c) < 32 or ord(c) == 127 for c in path):  # tree.txt is newline-delimited
         return False
     return ".." not in path.split("/")
 
@@ -79,6 +79,53 @@ def patch_paths(patch: str) -> list[str]:
     return out
 
 
+def patch_old_paths(patch: str) -> list[str]:
+    """Paths from '--- a/<path>' lines, so deletions also name their file."""
+    out = []
+    for line in patch.splitlines():
+        if line.startswith("--- a/"):
+            p = line[6:].rstrip("\t")
+            if p:
+                out.append(p)
+    return out
+
+
+def patch_touched_paths(patch: str) -> list[str]:
+    """New-side and old-side patch paths that are safe, without duplicates."""
+    seen: dict[str, None] = {}
+    for p in [*patch_paths(patch), *patch_old_paths(patch)]:
+        if is_safe_path(p):
+            seen[p] = None
+    return list(seen)
+
+
+def normalized_bytes(lines: list[str]) -> bytes:
+    """The stored form of a file: lines joined by LF with a final LF; 0 bytes when empty."""
+    return ("\n".join(lines) + "\n").encode("utf-8") if lines else b""
+
+
+def apply_check(files: dict[str, bytes], patch: str) -> bool:
+    """Run `git apply --check` for the patch in a temp folder holding exactly `files`.
+    Shared by GitSnapshot and BundleSnapshot so both give the same answer. Never raises."""
+    try:
+        if not all(is_safe_path(p) for p in patch_paths(patch)):
+            return False
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel, data in files.items():
+                if not is_safe_path(rel):
+                    continue
+                dest = Path(tmp) / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
+            done = subprocess.run(
+                ["git", "apply", "--check", "-"], input=patch.encode("utf-8", errors="replace"),
+                capture_output=True, cwd=tmp, check=False,
+            )
+        return done.returncode == 0
+    except (OSError, ValueError):
+        return False
+
+
 def parse_changed(diff: str) -> dict[str, list[tuple[int, int]]]:
     result: dict[str, list[tuple[int, int]]] = {}
     current: str | None = None
@@ -110,15 +157,6 @@ def parse_changed(diff: str) -> dict[str, list[tuple[int, int]]]:
             if count > 0:
                 result.setdefault(current, []).append((start, start + count - 1))
     return result
-
-
-def _skip_unsafe_members(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo | None:
-    """The stdlib 'data' filter, but members it rejects (e.g. absolute or escaping
-    symlinks) are left out instead of aborting the whole extraction."""
-    try:
-        return tarfile.data_filter(member, dest)
-    except tarfile.FilterError:
-        return None
 
 
 class GitSnapshot:
@@ -168,16 +206,11 @@ class GitSnapshot:
 
     def patch_applies(self, patch: str) -> bool:
         try:
-            if not all(is_safe_path(p) for p in patch_paths(patch)):
-                return False
-            archive = self._git("archive", "--format=tar", self.head_sha)
-            with tempfile.TemporaryDirectory() as tmp:
-                with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-                    tar.extractall(tmp, filter=_skip_unsafe_members)
-                done = subprocess.run(
-                    ["git", "apply", "--check", "-"], input=patch.encode("utf-8", errors="replace"),
-                    capture_output=True, cwd=tmp, check=False,
-                )
-            return done.returncode == 0
-        except (GitError, OSError, tarfile.TarError, ValueError):
+            files: dict[str, bytes] = {}
+            for p in patch_touched_paths(patch):
+                lines = self.read_lines(p) if p in self.tree() else None
+                if lines is not None:
+                    files[p] = normalized_bytes(lines)
+            return apply_check(files, patch)
+        except (GitError, OSError, ValueError):
             return False
