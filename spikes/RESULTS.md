@@ -37,3 +37,19 @@ Providers offered by `openminion setup --list-providers`: openai, anthropic, ope
 ollama (local, no credential, `http://127.0.0.1:11434`), cerebras, groq, cortensor-portal,
 cortensor-router (direct, `http://127.0.0.1:8080`), minimax, kimi, zai, zai-coding, deepseek,
 qwen-dashscope, gemini, xai, mistral, together, custom OpenAI- and Anthropic-compatible.
+
+## S2. Provider quick-starts
+
+Isolated `OPENMINION_HOME` per provider under `/tmp/om-spike/`.
+
+| Provider / model | Command | Outcome | Evidence |
+|---|---|---|---|
+| `echo` | `openminion run "hello"` | worked: prints `openminion: hello`, exit 0, 13.0 s wall time (cold start) | |
+| `echo` | `openminion doctor --check-turn --json` | worked: ok=25 warn=3 fail=0 | warns: identity profile missing, untrusted-content boundary posture, security summary |
+| `ollama` / `hf.co/HauhauCS/Qwen3.5-9B-...:Q4_K_M` (local, thinking + tools capable) | `openminion setup --no-chat --provider ollama --model <m> --check-provider` | failed: `provider.connection_smoke: ollama response did not include text or tool calls` after 39.8 s | Root cause reproduced with curl: the smoke check sends `max_output_tokens=128` (`cli/commands/doctor.py` ~line 893, mapped to Ollama `num_predict` at `modules/llm/providers/ollama/adapter.py:280`); the model spends all 128 tokens thinking and returns `content=''`, `done_reason=length`. Same prompt with `num_predict=1024` or `think:false` returns `ok`. Rough edge: smoke check is unusable for thinking models. Also its remediation text prints a literal `{model}` placeholder. |
+| same Ollama model | `openminion run "Reply with the single word: ok"` | failed: exit 2, `PROVIDER_ERROR ... ollama request failed with HTTP 500: ... raise_exception('System message must be at the...` | Model template rejects any request with two system messages or a non-leading system message (reproduced with curl: two system messages → same error; one leading system message → `ok`). Inferred, not captured: OpenMinion's turn sends more than one system message or a non-leading one. Not yet checked with a model whose template allows several system messages (e.g. `llama3.1`, the preset's recommended model; pulling it is a 4.7 GB download, not done). |
+| openai, anthropic, openrouter, groq, cerebras, gemini, deepseek, mistral, together, xai, others | — | not run: no key | no `*_API_KEY` set in the environment |
+| `cortensor-portal` / `oss-20b` | — | not run: no key | `CORTENSOR_API_KEY` not set |
+
+Consequence for plan 2 so far: no live provider works on this machine yet. `echo` works for
+offline paths.
