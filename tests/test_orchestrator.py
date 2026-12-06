@@ -17,7 +17,7 @@ SLEEPER = ["sh", "-c", "sleep 30"]  # ignores the spec path appended as $0
 BAD_CLAIM = "w2-unique-claim the loop never terminates"
 
 
-JUDGES = [WorkerSpec(id=j, provider="echo", model=f"echo-{j}") for j in ("j1", "j2", "j3")]
+JUDGES = [WorkerSpec(id=j, provider="echo", model=f"echo-{j}") for j in ("j1", "j2")]
 
 
 def echo_roster(*ids):

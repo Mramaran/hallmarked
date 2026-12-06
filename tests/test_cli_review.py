@@ -10,8 +10,7 @@ from hallmarked.cli import app
 
 runner = CliRunner()
 ROSTER = ("workers:\n  - {id: w1, provider: echo, model: echo-a}\n  - {id: w2, provider: echo, model: echo-b}\n"
-          "judges:\n  - {id: j1, provider: echo, model: echo-j1}\n  - {id: j2, provider: echo, model: echo-j2}\n"
-          "  - {id: j3, provider: echo, model: echo-j3}\n")
+          "judges:\n  - {id: j1, provider: echo, model: echo-j1}\n  - {id: j2, provider: echo, model: echo-j2}\n")
 
 
 def hallmarked_verify(bundle: Path, pub: Path) -> subprocess.CompletedProcess:

@@ -5,6 +5,7 @@
 The spec is JSON written by the orchestrator:
   job_dir, worker, attempt, provider, model, repo_dir, base_sha, head_sha,
   rubric_dir, skill_dir (str|null; folder whose SKILL.md is the instructions, default rubric_dir),
+  home (str|null; absolute <job_dir>/homes/<id>[.judge], default <job_dir>/homes/<worker>),
   role ("reviewer" default | "judge"), message (str; the whole message of a judge), out_name (str|null;
   output file stem, default <worker>.attempt<n>), feedback (str|null), message_file (str|null; offline test hook,
   its text is the whole message), turn_timeout_s (float|null; passed to agent.run).
@@ -264,11 +265,28 @@ def agent_arguments(spec: dict) -> dict:
             "message": build_message(spec.get("feedback"), spec.get("message_file"))}
 
 
+_HOME_NAME_RE = re.compile(r"[A-Za-z0-9_-]+(\.judge)?")
+
+
+def home_for(spec: dict) -> Path:
+    """The OpenMinion home of this call: spec["home"] when given (the orchestrator passes
+    <job_dir>/homes/<id>.judge for every judge-role call), else <job_dir>/homes/<worker>.
+    An explicit home must be an absolute path directly under <job_dir>/homes."""
+    homes = Path(os.path.normpath(Path(spec["job_dir"]) / "homes"))
+    given = spec.get("home")
+    if not given:
+        return homes / spec["worker"]
+    path = Path(os.path.normpath(given))
+    if not Path(given).is_absolute() or path.parent != homes or not _HOME_NAME_RE.fullmatch(path.name):
+        raise WorkerSetupError(f"spec home must be <job_dir>/homes/<id> or <id>.judge, got {given!r}")
+    return path
+
+
 def run_spec(spec: dict, record: dict) -> None:
     job_dir = Path(spec["job_dir"])
     worker, attempt = spec["worker"], int(spec["attempt"])
     provider, model = spec["provider"], spec["model"]
-    home = job_dir / "homes" / worker
+    home = home_for(spec)
     home.mkdir(parents=True, exist_ok=True)
     os.environ["OPENMINION_HOME"] = str(home)
     log = FindingsLog(job_dir / "findings" / f"{worker}.jsonl")
@@ -313,8 +331,7 @@ def main(argv: list[str] | None = None) -> int:
         out_path = Path(spec["job_dir"]) / "out" / f"{out_name(spec)}.json"
         if spec.get("message_file") and spec["provider"] != "echo":
             raise WorkerSetupError("message_file is an offline test hook and is only honoured for provider 'echo'")
-        home = Path(spec["job_dir"]) / "homes" / spec["worker"]
-        cleaned = clean_env(home, spec["provider"])
+        cleaned = clean_env(home_for(spec), spec["provider"])
         os.environ.clear()  # the in-process Agent reads os.environ
         os.environ.update(cleaned)
         run_spec(spec, record)

@@ -79,3 +79,14 @@ def test_judge_echo_worker_writes_out_name(tmp_path):
     out = json.loads((job / "out" / "judge.f0.a.json").read_text())
     assert out["error"] is None and VERDICTS in out["reply"]
     assert (job / "homes" / "judge1" / "skills-src" / "hallmarked-judge" / "SKILL.md").is_file()
+
+
+def test_spec_home_is_explicit_and_stays_under_job_homes(tmp_path):
+    job = tmp_path / "job"
+    spec = {"job_dir": str(job), "worker": "j1"}
+    assert worker.home_for(spec) == job / "homes" / "j1"
+    assert worker.home_for({**spec, "home": str(job / "homes" / "j1.judge")}) == job / "homes" / "j1.judge"
+    for bad in (str(tmp_path / "elsewhere"), str(job / "homes"), str(job / "homes" / "a" / "b"),
+                str(job / "homes" / ".." / "x"), "homes/j1.judge"):
+        with pytest.raises(worker.WorkerSetupError):
+            worker.home_for({**spec, "home": bad})

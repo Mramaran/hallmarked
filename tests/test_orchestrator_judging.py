@@ -120,7 +120,10 @@ def test_judges_agree_uphold_and_reject_and_merge_credits_both(tmp_path, setup):
         message = json.loads((job / "specs" / f"j1.{w}.attempt1.chunk0.json").read_text())["message"]
         assert "compute_total" in message
         assert "w1" not in message and "w2" not in message and "echo-" not in message
-    assert (job / "homes" / "j1" / "skills-src" / "hallmarked-code-review-judge" / "SKILL.md").is_file()
+        spec_json = json.loads((job / "specs" / f"j1.{w}.attempt1.chunk0.json").read_text())
+        assert spec_json["home"] == str(job / "homes" / "j1.judge")
+    assert (job / "homes" / "j1.judge" / "skills-src" / "hallmarked-code-review-judge" / "SKILL.md").is_file()
+    assert not (job / "homes" / "j1").exists()
 
     final = read(root, "final_review.json")
     assert len(final["findings"]) == 1
@@ -258,3 +261,77 @@ def test_seal_verdict_and_add_text_path_rules(tmp_path):
             w.add_text(bad, "x", kind="x")
     kinds = [json.loads(x)["kind"] for x in (tmp_path / "b" / "ledger.jsonl").read_text().splitlines()]
     assert "verdict_sealed" in kinds
+
+
+def _job(tmp_path, snap, priv, ros, budgets=Budgets()):
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    job = _Job(job_dir, snap, ros, RUBRIC_DIR, budgets, priv, None, ["false"], offline=True)
+    writer = BundleWriter(job_dir / "bundle", {"id": "j", "checks_version": "1",
+                                               "rubric": job.rubric.model_dump()})
+    writer.add_snapshot(snap)
+    return job, writer
+
+
+def test_reviewer_as_second_opinion_never_uses_its_reviewer_home(tmp_path, setup, monkeypatch):
+    from hallmarked.orchestrator import _JudgeCall
+    snap, priv, pub, _ = setup
+    job, writer = _job(tmp_path, snap, priv, roster(["w1", "w2"], ["j1", "j2"]))
+    seen = {}
+    monkeypatch.setattr(job, "_spawn", lambda w, attempt, name, spec: seen.update(spec) or None)
+    reviewer = job.roster.workers[1]
+    job._launch_judge(_JudgeCall(judge=reviewer, name="w2.w1.attempt1.second.chunk0", writer="w1",
+                                 attempt=1, indexes=[0], message="m", second=True))
+    assert seen["home"] == str(job.job_dir / "homes" / "w2.judge")
+    assert seen["role"] == "judge" and seen["worker"] == "w2"
+
+
+def test_budget_exhausted_before_judging_starts_nothing(tmp_path, setup):
+    snap, priv, pub, _ = setup
+    job, writer = _job(tmp_path, snap, priv, roster(["w1"], ["j1", "j2"]), Budgets(max_model_calls=2))
+    raw = review_json(A)
+    writer.seal_review("w1", 1, raw)
+    check = check_review(raw, snap, job.rubric)
+    review = parse_review(raw)[0]
+    writer.add_check("w1", 1, check, review, snap)
+    job.model_calls = 2
+    result = run_judging(job, writer, [ReviewRecord("w1", "echo-w1", 1, review, check)])
+    writer.close(priv)
+    assert result.stopped_by == "max_model_calls"
+    assert not (job.job_dir / "specs").exists()
+    assert not (writer.root / "judging.json").exists()
+    assert verify_bundle(writer.root, pub).ok
+
+
+def test_preflight_runs_concurrently_and_records_in_roster_order(tmp_path, setup, monkeypatch):
+    import threading
+    import time as _time
+    snap, priv, pub, _ = setup
+    active, peak, lock, homes = [0], [0], threading.Lock(), []
+
+    def fake_prepare(home, provider, model, skill_dir, **k):
+        homes.append((Path(home).name, Path(skill_dir).name))
+
+    def fake_preflight(home, **k):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        _time.sleep(0.2 if Path(home).name == "w1" else 0.05)
+        with lock:
+            active[0] -= 1
+        return {"ok": True, "summary": {}, "failed_checks": [], "home": Path(home).name}
+
+    monkeypatch.setattr("hallmarked.orchestrator.prepare_home", fake_prepare)
+    monkeypatch.setattr("hallmarked.orchestrator.preflight", fake_preflight)
+    ros = roster(["w1", "w2", "w3"], ["j1", "j2", "j3"])
+    job, writer = _job(tmp_path, snap, priv, ros)
+    t0 = _time.monotonic()
+    assert job._preflight_all(writer) == []
+    assert _time.monotonic() - t0 < 0.2 * 6 * 0.6
+    assert 1 < peak[0] <= 4
+    assert sorted(homes) == sorted([("w1", "code-review"), ("w2", "code-review"), ("w3", "code-review"),
+                                    ("j1.judge", "judge"), ("j2.judge", "judge"), ("j3.judge", "judge")])
+    writer.close(priv)
+    pre = [p for p in ledger_paths(writer.root) if p and p.startswith("preflight/")]
+    assert pre == [f"preflight/{i}.json" for i in ("w1", "w2", "w3", "j1", "j2", "j3")]
+    assert read(writer.root, "preflight/j1.json")["home"] == "j1.judge"

@@ -19,7 +19,9 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -37,12 +39,13 @@ from hallmarked.reply import extract_json_text, extract_review_text, record_judg
 from hallmarked.roster import Roster, WorkerSpec, check_roster, preflight
 from hallmarked.rubric import load_rubric, rubric_hash
 from hallmarked.snapshot import GitError, GitSnapshot
-from hallmarked.worker import clean_env, prepare_home
+from hallmarked.worker import clean_env, home_for, prepare_home
 
 ORCHESTRATOR_LOG = "orchestrator"
 JUDGE_SKILL_SUBDIR = "judge"
 HUMAN_DECISIONS = {"uphold": "upheld_by_human", "reject": "rejected_by_human"}
 _JUDGED_STATUSES = (FindingStatus.upheld, FindingStatus.misplaced)
+PREPARE_THREADS = 4
 _POLL_S = 0.1
 _ERR_MAX = 1000
 
@@ -245,22 +248,32 @@ class _Job:
                          reviews=list(self.summaries))
 
     def _preflight_all(self, writer: BundleWriter) -> list[str]:
-        reasons = []
+        """prepare_home + preflight for every reviewer home and every judge home (homes/<id>.judge),
+        at most PREPARE_THREADS at once and within each provider's concurrency limit; results are
+        recorded in roster order (reviewers, then judges) so the bundle does not depend on timing."""
         max_steps = max_steps_for(self.budgets, len(self.roster.workers))
-        homes = [(w, self.rubric_dir) for w in self.roster.workers]
-        homes += [(j, self.judge_skill_dir) for j in self.roster.judges]
-        for w, skill_dir in homes:
-            home = self.job_dir / "homes" / w.id
-            try:
-                with self.log.call("setup", "prepare_home", w.provider, w.model):
-                    prepare_home(home, w.provider, w.model, skill_dir, log=self.log, max_steps=max_steps)
-            except Exception as exc:  # noqa: BLE001 - becomes a blocked reason, never a crash
-                result = {"ok": False, "summary": {}, "failed_checks": [],
-                          "reason": scrub(f"prepare_home failed: {type(exc).__name__}: {exc}")[:_ERR_MAX]}
-            else:
+        homes = [(w, self.job_dir / "homes" / w.id, self.rubric_dir) for w in self.roster.workers]
+        homes += [(j, self.judge_home(j), self.judge_skill_dir) for j in self.roster.judges]
+        limits = {p: threading.Semaphore(self.roster.concurrency_for(p)) for p in {w.provider for w, _, _ in homes}}
+
+        def one(w: WorkerSpec, home: Path, skill_dir: Path) -> dict:
+            with limits[w.provider]:
+                try:
+                    with self.log.call("setup", "prepare_home", w.provider, w.model):
+                        prepare_home(home, w.provider, w.model, skill_dir, log=self.log, max_steps=max_steps)
+                except Exception as exc:  # noqa: BLE001 - becomes a blocked reason, never a crash
+                    return {"ok": False, "summary": {}, "failed_checks": [],
+                            "reason": scrub(f"prepare_home failed: {type(exc).__name__}: {exc}")[:_ERR_MAX]}
                 with self.log.call("preflight", "doctor --check-turn", w.provider, w.model) as rec:
                     result = preflight(home, timeout_s=self.budgets.preflight_timeout_s, provider=w.provider)
                     rec["message"] = result.get("reason")
+                return result
+
+        with ThreadPoolExecutor(max_workers=max(1, min(PREPARE_THREADS, len(homes)))) as pool:
+            futures = [pool.submit(one, *item) for item in homes]
+            results = [f.result() for f in futures]
+        reasons = []
+        for (w, _, _), result in zip(homes, results):
             writer.add_json(f"preflight/{w.id}.json", result, kind="preflight")
             if not result.get("ok"):
                 reasons.append(f"preflight failed for {w.id}: {result.get('reason') or 'not ok'}")
@@ -286,8 +299,14 @@ class _Job:
                 "model": j.model, "rubric_dir": str(self.rubric_dir), "skill_dir": str(self.judge_skill_dir),
                 "role": "judge", "message": call.message, "out_name": call.name, "feedback": None,
                 "message_file": str(files[0]) if files else None,
+                "home": str(self.judge_home(j)),
                 "turn_timeout_s": turn_timeout_for(self.budgets.worker_timeout_s)}
         return self._spawn(j, 1, call.name, spec)
+
+    def judge_home(self, w: WorkerSpec) -> Path:
+        """Every judge-role call (judge or second opinion, even by a reviewer) runs in
+        homes/<id>.judge; ids cannot contain a dot, so this is never a reviewer's home."""
+        return self.job_dir / "homes" / f"{w.id}.judge"
 
     def _spawn(self, w: WorkerSpec, attempt: int, name: str, spec: dict) -> _Run:
         spec_path = self.job_dir / "specs" / f"{name}.json"
@@ -299,7 +318,7 @@ class _Job:
         try:
             proc = subprocess.Popen([*self.worker_cmd, str(spec_path)], stdin=subprocess.DEVNULL,
                                     stdout=fh, stderr=subprocess.STDOUT, start_new_session=True,
-                                    env=clean_env(self.job_dir / "homes" / w.id, w.provider))
+                                    env=clean_env(home_for(spec), w.provider))
         except BaseException:
             fh.close()
             raise
@@ -526,6 +545,8 @@ class _Job:
         if stopped is not None:
             return JudgingResult(findings=judged, calls=infos, stopped_by=stopped)
 
+        second_calls: list[_JudgeCall] = []
+
         def vote(judge_id: str, jf: JudgedFinding, second: bool) -> str | None:
             for call in (*first_calls, *second_calls):
                 if ((call.judge.id, call.writer, call.attempt, call.second) == (judge_id, jf.writer, jf.attempt, second)
@@ -533,7 +554,6 @@ class _Job:
                     return results.get(call.name, {}).get(jf.index)
             return None
 
-        second_calls: list[_JudgeCall] = []
 
         recs = {(r.worker, r.attempt): r for r in reviews}
         second_items: dict[tuple[str, int], list[tuple[int, Finding]]] = {}
