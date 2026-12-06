@@ -194,3 +194,26 @@ def test_assign_same_model_judges_refused_in_all_modes():
     assert assign_judges("w", js, allow_same_provider=True) is None
     js = [spec("j1", "echo", "e"), spec("j2", "echo", "e"), spec("j3", "echo", "e3")]
     assert [j.id for j in assign_judges("w", js, allow_same_provider=True)] == ["j1", "j3"]
+
+
+def test_check_roster_judges_sharing_one_model_not_ok():
+    v = check_roster(roster(W, [("j1", "openai", "openai/m3"), ("j2", "openrouter", "M3")]), allow_echo=False)
+    assert not v.ok and any("two different judge models" in x for x in v.reasons)
+
+
+def test_check_roster_offline_judges_sharing_one_model_not_ok():
+    r = roster([("a", "echo", "e1"), ("b", "echo", "e2")], [("j1", "echo", "e"), ("j2", "echo", "e")])
+    v = check_roster(r, allow_echo=True)
+    assert not v.ok and any("two different judge models" in x for x in v.reasons)
+
+
+def test_decide_severity_case_insensitive():
+    assert decide("Critical", U, U, R) == ("disputed", REASON_CRITICAL)
+    assert decide("CRITICAL", U, R, U) == ("disputed", REASON_CRITICAL)
+
+
+@pytest.mark.parametrize("sev", ["major", "minor", "nit"])
+def test_no_second_opinion_needed_means_not_disputed(sev):
+    for a, b in itertools.product([U, R, N, None], repeat=2):
+        if not needs_second_opinion(sev, a, b):
+            assert decide(sev, a, b, None)[0] != "disputed"

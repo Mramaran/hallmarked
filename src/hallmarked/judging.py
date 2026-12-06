@@ -199,7 +199,7 @@ def decide(severity: str, first: str | None, second: str | None,
     overall values or None (failed/absent, equivalent to unsure). `third` is the second opinion;
     it is ignored when the first two judges agree, unless the finding is critical, where a
     differing third vote breaks unanimity."""
-    critical = str(getattr(severity, "value", severity)) == "critical"
+    critical = str(getattr(severity, "value", severity)).lower() == "critical"
     a, b, c = _firm(first), _firm(second), _firm(third)
     if a is not None and a == b:
         if critical and third is not None and c != a:

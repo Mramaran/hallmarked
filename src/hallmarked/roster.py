@@ -117,6 +117,9 @@ def check_roster(roster: Roster, allow_echo: bool) -> RosterVerdict:
     if judges:
         if len(judges) < 2:
             reasons.append("need at least two judges")
+        elif len({normalise_model(j.model) for j in judges}) < 2:
+            reasons.append("need at least two different judge models "
+                           "(the same model through two providers counts once)")
         elif not offline and len({j.provider for j in judges}) < 2:
             reasons.append("need judges on at least two different providers")
     reduced = len(models) < len(workers)
