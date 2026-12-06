@@ -4,6 +4,15 @@ from pathlib import Path
 
 import pytest
 
+from hallmarked.models import Finding
+from hallmarked.rubric import load_rubric
+from hallmarked.snapshot import GitSnapshot
+
+BASE = {"a.py": "def f():\n    return 1\n", "keep.py": "KEEP = 1\n"}
+HEAD = {"a.py": "def f():\n    value = compute_total()\n    return value\n",
+        "crlf.txt": b"first line\r\nsecond line\r\n", "blob.bin": b"\xff\xfe\x00\x01"}
+RUBRIC_DIR = Path(__file__).resolve().parent.parent / "rubrics" / "code-review"
+
 # Isolate fixture repos from the developer's global/system git config
 # (core.autocrlf, init.defaultBranch, commit signing, hooks templates ...).
 _ISOLATED_ENV = {
@@ -55,3 +64,21 @@ def make_repo(tmp_path):
         return repo, base, head
 
     return build
+
+
+def finding(**overrides) -> Finding:
+    data = dict(file="a.py", line_start=2, line_end=2, quote="value = compute_total()",
+                claim="total is computed without validation", severity="major",
+                severity_reason="r", symbols=["compute_total"])
+    data.update(overrides)
+    return Finding(**data)
+
+
+@pytest.fixture
+def snap(make_repo):
+    return GitSnapshot(*make_repo(BASE, HEAD))
+
+
+@pytest.fixture
+def rubric():
+    return load_rubric(RUBRIC_DIR)

@@ -1,10 +1,8 @@
 import pytest
+from conftest import BASE, HEAD
 
 from hallmarked.snapshot import GitSnapshot, is_safe_path, parse_changed, patch_paths
 
-BASE = {"a.py": "def f():\n    return 1\n", "keep.py": "KEEP = 1\n"}
-HEAD = {"a.py": "def f():\n    value = compute_total()\n    return value\n",
-        "crlf.txt": b"first line\r\nsecond line\r\n", "blob.bin": b"\xff\xfe\x00\x01"}
 
 
 def test_shas_and_tree(make_repo):
