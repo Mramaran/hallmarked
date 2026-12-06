@@ -131,7 +131,7 @@ uv run hallmarked review \
 uv run hallmarked verify "$WORK/job2/bundle" --public-key "$WORK/keys/hallmarked.pub"
 ```
 
-The first output line is `OFFLINE (echo) run`; the job is also marked offline in `job.json`. Then come one line per review (`worker attempt status passed/fabricated/unsupported`), the job status, the bundle path and the root hash. `--allow-echo` is the only way echo workers run, and `--message-file WORKER=PATH` (repeatable, attempt 1 only) is rejected without it. Without `--allow-echo` an echo roster ends `blocked`, with a bundle that says why.
+The output has one line per review (`worker attempt status passed/fabricated/unsupported`), the job status, the bundle path and the root hash. An echo job is marked offline in `job.json`, and every review line and the status line end with ` [offline]`; a roster with more worker slots than distinct models is marked reduced and gets ` [reduced]` the same way. `--allow-echo` is the only way echo workers run, and `--message-file WORKER=PATH` (repeatable, attempt 1 only) is rejected without it. Without `--allow-echo` an echo roster ends `blocked`, with a bundle that says why.
 
 Live form, for a roster with at least two different models on two different providers (provider keys come from environment variables):
 
@@ -139,9 +139,13 @@ Live form, for a roster with at least two different models on two different prov
 uv run hallmarked review --pr openminion/openminion#123 --roster my-roster.yaml --out jobs/pr123 --key keys/hallmarked.key
 ```
 
-Exit codes: 0 `accepted` (at least one review is mechanically acceptable), 1 `rejected`, 3 `blocked` (roster rules or a preflight failed; no worker turn ran), 4 `budget_exceeded`, 2 usage or setup errors. Budgets: `--max-model-calls`, `--max-tokens`, `--wall-clock-s`. If the orchestrator itself fails unexpectedly, the command prints one `job failed: ...` line and exits 2; the bundle is then incomplete and will not verify.
+Exit codes: 0 `accepted` (at least one review is mechanically acceptable), 1 `rejected`, 3 `blocked` (roster rules, reading the snapshot from git, or a preflight failed; no review turn ran), 4 `budget_exceeded`, 2 usage or setup errors. Budgets: `--max-model-calls`, `--max-tokens`, `--wall-clock-s`. Each worker home's `runtime.agent_loop_max_steps` is set to `max(4, max_model_calls // (workers * max_attempts))`. `--worker-timeout-s` (default 900) kills a worker attempt; its model turn gets that minus 30 seconds (at least 30). If the orchestrator itself fails unexpectedly, the command prints one `job failed: ...` line and exits 2; it says whether a bundle was started (then incomplete and will not verify) or the job failed before the bundle was created.
 
-Limitation: with `--pr`, the base is the remote's default branch unless you pass `--base-branch NAME`. A PR into another branch (a release or stacked branch) reviewed without it would include commits that are not part of the PR. `--base-branch` is only valid with `--pr`. PR clones are cached in `~/.cache/hallmarked/repos/OWNER__REPO` (change with `--cache`), never inside the job folder.
+Preflight cost: before any review turn, every worker home runs `openminion doctor --check-turn`, which makes one real (paid, for a live provider) model turn per worker. These turns are not counted in the budgets. `--preflight-timeout-s` (default 600) bounds each one; the Portal can be slow.
+
+Each OpenMinion process (setup, preflight, worker) gets a cleaned environment: no inherited `OPENMINION_*` variable except its own `OPENMINION_HOME`, and no credential variable of a provider other than its own (names from OpenMinion's setup catalog).
+
+Limitation: with `--pr`, the base is the remote's default branch unless you pass `--base-branch NAME`. A PR into another branch (a release or stacked branch) reviewed without it would include commits that are not part of the PR. `--base-branch` is only valid with `--pr`. PR clones are cached in `~/.cache/hallmarked/repos/OWNER__REPO` (change with `--cache`), never inside the job folder. The cache is a full clone; a cache made as a partial clone (`--filter`) is refused with a message to delete it, because a partial clone would fetch missing files from the network in the middle of a job.
 
 ### Other options
 
@@ -154,7 +158,8 @@ Limitation: with `--pr`, the base is the remote's default branch unless you pass
 ## Bundle layout
 
 ```
-job.json                      job id, checks version, rubric and its hash, target repo and revisions
+job.json                      job id, checks version, rubric and its hash, target (no local paths);
+                              review bundles also: roster, budgets, openminion_version, offline, reduced
 snapshot/meta.json            resolved base and head SHAs, changed line ranges
 snapshot/pr.diff              the diff that was reviewed
 snapshot/tree.txt             file list at head
@@ -166,9 +171,23 @@ ledger.jsonl                  hash-chained log of every record written
 manifest.json                 file hashes, ledger head, root hash, signature, public key
 ```
 
+Bundles written by `review` also hold:
+
+```
+replies/<worker>.attemptN.json  the raw model reply, whether JSON was extracted from it, and any worker error
+preflight/<worker>.json         the worker home's `doctor --check-turn` result
+feedback/<worker>.attemptN.json the revision feedback sent with attempt N (N >= 2)
+findings/<worker>.json          the worker's OpenMinion call log; findings/orchestrator.json the job's own
+result.json                     job status, reasons, budget use and the per-review summary
+```
+
+In `job.json` the target is `{repo (folder name only), base, head, base_sha, head_sha}` for `--repo` and `{remote_url, pr, base_branch, base_sha, head_sha}` for `--pr`.
+
 ## What `verify` proves
 
 `verify` re-reads the bundle and checks, in order: every file matches the hash in the manifest and nothing extra is present; the ledger hash chain is intact; the Ed25519 signature over the root hash is valid, and with `--public-key` it was made by the key you pinned; and for every sealed review, re-running the mechanical checks on the bundle's own snapshot gives byte-for-byte the stored result. So a finding's status cannot be changed, and a review cannot be swapped, without verification failing.
+
+`verify` does not re-derive the reply extraction (that `reviews/` holds the JSON taken from `replies/`) or the job status in `result.json`; those files, like `preflight/`, `feedback/` and `findings/`, are covered only by their hashes and the signature.
 
 The stated limit: whoever holds the signing key can rewrite a whole bundle, rebuild the chain and sign it again. Pinning the public key tells you who signed, not that the signer was honest. The second anchor is committed git history: commit the bundle (and the public key) and later changes show up as history. `--deep` additionally ties the snapshot to a repository you have on disk.
 

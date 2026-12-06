@@ -91,6 +91,7 @@ Isolated `OPENMINION_HOME` per provider under `/tmp/om-spike/`.
 | same Ollama model | `openminion run "Reply with the single word: ok"` | failed: exit 2, `PROVIDER_ERROR ... ollama request failed with HTTP 500: ... raise_exception('System message must be at the...` | Model template rejects any request with two system messages or a non-leading system message (reproduced with curl: two system messages → same error; one leading system message → `ok`). Inferred, not captured: OpenMinion's turn sends more than one system message or a non-leading one. Not yet checked with a model whose template allows several system messages (e.g. `llama3.1`, the preset's recommended model; pulling it is a 4.7 GB download, not done). |
 | openai, anthropic, openrouter, groq, cerebras, gemini, deepseek, mistral, together, xai, others | — | not run: no key | no `*_API_KEY` set in the environment |
 | `cortensor-portal` / `oss-20b` | — | not run: no key | `CORTENSOR_API_KEY` not set |
+| — (home `/tmp/om-spike/home2`) | `openminion run` with `daemon_auto_start=true` (default) | side effect: left a persistent `openminion.daemon serve` process for the home (`/tmp/om-spike/home2`) running ~2 h until stopped with `openminion daemon stop` | Hallmarked workers do not call `openminion run` (they use `Agent.run` in-process) |
 
 Consequence for plan 2 so far: no live provider works on this machine yet. `echo` works for
 offline paths.
