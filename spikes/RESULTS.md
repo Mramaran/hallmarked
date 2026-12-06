@@ -74,3 +74,22 @@ Consequence for plan 2: the real `Agent` path can be tested offline with `echo` 
 confirmed), but only because of the first-object recovery: an offline test review must be the
 only JSON object in the text, and stay under 12,000 characters. Workers must not use a list
 `output_type`.
+
+## S4. Separate-process workers
+
+Scripts: `spikes/s4_worker.py`, `spikes/s4_two_workers.py` (two processes started together,
+`OPENMINION_HOME` per worker, own session id, provider `echo`).
+
+| Check | Outcome |
+|---|---|
+| Both processes exit 0 | worked |
+| Each output contains its own text and not the other's | worked |
+| Each home contains only its own session (other worker's session id in none of its 20 files) | worked |
+| Turns overlapped in time (true concurrency, not serialised) | worked: overlapped; 1.89 s and 1.87 s per worker including startup |
+| Default home `~/.openminion` untouched | worked: not created, not changed |
+| Same check on a live model | not run: no working live provider on this machine (S2) |
+| Shared-runtime `@tool` turns serialised by the tool registry lock (reported fact) | not checked: plan 2 uses one process per worker, so this path is not on its critical route |
+
+Consequence for plan 2: one process per worker with its own `OPENMINION_HOME` (after
+`openminion config init`) shows no shared-state collision on `echo`. Needs one confirming run on
+a live provider before the claim is "works" rather than "echo only".
