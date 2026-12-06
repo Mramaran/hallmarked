@@ -82,7 +82,7 @@ class ReviewCheck(BaseModel):
     mechanically_acceptable: bool = False
 
 
-def _validation_text(exc: ValidationError) -> str:
+def validation_text(exc: ValidationError) -> str:
     """Stable across pydantic versions: only location and error type, no values, URLs or prose."""
     parts = []
     for err in exc.errors(include_url=False):
@@ -96,6 +96,9 @@ def _validation_text(exc: ValidationError) -> str:
                     text += f" ({fixed})"
         parts.append(text)
     return "; ".join(parts)
+
+
+_validation_text = validation_text  # private alias kept for older imports
 
 
 def parse_review(raw_text: str) -> tuple[Review | None, str | None]:
@@ -117,4 +120,4 @@ def parse_review(raw_text: str) -> tuple[Review | None, str | None]:
     try:
         return Review.model_validate(data), None
     except ValidationError as exc:
-        return None, _validation_text(exc)
+        return None, validation_text(exc)

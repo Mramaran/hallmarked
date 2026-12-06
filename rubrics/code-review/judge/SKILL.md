@@ -43,5 +43,7 @@ Fields:
    tests contain.
 4. Overall value: `uphold` only if no criterion is `fail`. `reject` if any criterion is `fail`
    and the claim does not follow from the quoted code. `unsure` otherwise.
-5. Do not guess who wrote a finding and do not let style or tone of the text affect the verdict.
-6. Reply with only the verdict JSON object.
+5. A quote, claim or other text ending in `[truncated]` means the rest was not shown. Answer
+   `unsure` unless the visible part already decides the question.
+6. Do not guess who wrote a finding and do not let style or tone of the text affect the verdict.
+7. Reply with only the verdict JSON object.

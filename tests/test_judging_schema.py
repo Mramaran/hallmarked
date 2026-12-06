@@ -44,10 +44,29 @@ def test_missing_index_absent():
     assert 1 not in got and err is None
 
 
-def test_duplicate_index_first_wins():
+def test_duplicate_index_dropped_entirely():
     a, b = entry(0), entry(0, overall="reject")
-    got, err = parse_verdict(json.dumps({"verdicts": [a, b]}), [0], 3)
-    assert got[0].overall == "uphold" and "duplicate" in err
+    got, err = parse_verdict(json.dumps({"verdicts": [a, b, entry(1)]}), [0, 1], 3)
+    assert list(got) == [1] and "1 verdict index(es) dropped: duplicate finding_index" in err
+    got, err = parse_verdict(json.dumps({"verdicts": [entry(0, n=2), entry(0)]}), [0], 3)
+    assert got == {} and "duplicate" in err
+
+
+def test_uphold_with_failed_criterion_dropped():
+    bad = entry(0)
+    bad["criteria"] = [{"result": "fail", "reason": "r"}] * 3
+    got, err = parse_verdict(json.dumps({"verdicts": [bad, entry(1)]}), [0, 1], 3)
+    assert list(got) == [1] and "1 verdict(s) dropped: uphold with a failed criterion" in err
+    ok = {**bad, "overall": "reject"}
+    assert 0 in parse_verdict(json.dumps({"verdicts": [ok]}), [0], 3)[0]
+
+
+def test_truncation_line_only_when_clipped():
+    assert "[truncated]" not in judge_message([(0, finding(0))], QUESTIONS)
+    big = Finding(file="a.py", line_start=1, line_end=2, quote="q" * 5000, claim="c",
+                  severity="minor", severity_reason="r")
+    msg = judge_message([(0, big)], QUESTIONS)
+    assert "Some text below was truncated; see [truncated] markers." in msg
 
 
 def test_schema_errors_stable_and_value_free():
@@ -93,5 +112,5 @@ def test_judge_skill_file():
     head = yaml.safe_load(text.split("---")[1])
     assert head["name"] == "hallmarked-code-review-judge" and head["description"]
     for needle in ("finding_index", "criteria", "overall", "uphold", "reject", "unsure",
-                   "only if no criterion is `fail`", "Reply with only the verdict JSON"):
+                   "only if no criterion is `fail`", "[truncated]", "Reply with only the verdict JSON"):
         assert needle in text

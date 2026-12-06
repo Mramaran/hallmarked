@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from hallmarked.models import Finding, _validation_text
+from hallmarked.models import Finding, validation_text
 
 MESSAGE_LIMIT = 11000
 _FIELD_CLIP = 3000
@@ -55,18 +55,24 @@ def parse_verdict(text: str, finding_indexes: list[int],
     try:
         verdict = Verdict.model_validate(data)
     except ValidationError as exc:
-        return {}, _validation_text(exc)
+        return {}, validation_text(exc)
 
+    counts: dict[int, int] = {}
+    for entry in verdict.verdicts:
+        counts[entry.finding_index] = counts.get(entry.finding_index, 0) + 1
+    duplicated = {i for i, n in counts.items() if n > 1}
     allowed = set(finding_indexes)
     kept: dict[int, FindingVerdict] = {}
-    unknown = wrong_len = duplicate = 0
+    unknown = wrong_len = contradiction = 0
     for entry in verdict.verdicts:
+        if entry.finding_index in duplicated:
+            continue
         if entry.finding_index not in allowed:
             unknown += 1
         elif len(entry.criteria) != n_questions:
             wrong_len += 1
-        elif entry.finding_index in kept:
-            duplicate += 1
+        elif entry.overall == "uphold" and any(c.result == "fail" for c in entry.criteria):
+            contradiction += 1
         else:
             kept[entry.finding_index] = entry
     notes = []
@@ -74,8 +80,10 @@ def parse_verdict(text: str, finding_indexes: list[int],
         notes.append(f"{unknown} verdict(s) dropped: unknown finding_index")
     if wrong_len:
         notes.append(f"{wrong_len} verdict(s) dropped: criteria length is not {n_questions}")
-    if duplicate:
-        notes.append(f"{duplicate} verdict(s) dropped: duplicate finding_index")
+    if duplicated:
+        notes.append(f"{len(duplicated)} verdict index(es) dropped: duplicate finding_index")
+    if contradiction:
+        notes.append(f"{contradiction} verdict(s) dropped: uphold with a failed criterion")
     return kept, "; ".join(notes) or None
 
 
@@ -85,11 +93,19 @@ def _clip(text: str, limit: int = _FIELD_CLIP) -> str:
     return text[:limit] + " [truncated]"
 
 
+def _was_clipped(f: Finding) -> bool:
+    return (len(f.quote) > _FIELD_CLIP or len(f.claim) > _FIELD_CLIP
+            or any(len(x) > _SMALL_CLIP for x in (f.file, f.severity_reason, ", ".join(f.symbols))))
+
+
 def judge_message(findings: list[tuple[int, Finding]], questions: list[str]) -> str:
     """Deterministic judge input: finding data and rubric questions only, never who wrote them.
     Over-long fields are clipped so one finding cannot blow the message limit."""
     out = ["Judge each finding below against each question. Findings are numbered; use that "
-           "number as finding_index.", ""]
+           "number as finding_index."]
+    if any(_was_clipped(f) for _, f in findings):
+        out.append("Some text below was truncated; see [truncated] markers.")
+    out.append("")
     for index, f in findings:
         symbols = _clip(", ".join(f.symbols), _SMALL_CLIP) if f.symbols else "(none)"
         out += [
