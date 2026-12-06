@@ -1,4 +1,4 @@
-"""Command line interface: keygen, check, review, verify."""
+"""Command line interface: keygen, check, review, canary, verify, report."""
 from __future__ import annotations
 
 import json
@@ -14,8 +14,10 @@ from hallmarked.canary import CANARY_KINDS, run_canary
 from hallmarked.checks import CHECKS_VERSION, check_review
 from hallmarked.github import fetch_pr, parse_target
 from hallmarked.judging import HUMAN_DECISIONS
+from hallmarked.canon import canonical_json
 from hallmarked.models import FindingStatus, parse_review
 from hallmarked.orchestrator import Budgets, run_job
+from hallmarked.reputation import format_report, reputation, scan_bundles
 from hallmarked.roster import load_roster
 from hallmarked.rubric import load_rubric, rubric_hash
 from hallmarked.signing import load_key, sign, write_keypair
@@ -477,6 +479,32 @@ def verify(
         for fl in report.failures:
             typer.echo(f"{fl.stage}  {fl.record}  {_one_line(fl.detail)}")
     raise typer.Exit(0 if report.ok else 1)
+
+
+@app.command()
+def report(
+    bundles: Path = typer.Option(..., "--bundles", help="Folder holding bundles (searched recursively)."),
+    public_key: Optional[Path] = typer.Option(None, "--public-key", help="Pinned public key file. Without it "
+                                              "bundles are accepted on their own embedded signature."),
+    as_json: bool = typer.Option(False, "--json", help="Print canonical JSON."),
+) -> None:
+    """Reputation from verified bundles: leaderboard and per-model reliability. Bundles that fail
+    verify are listed as skipped; canary and offline (echo) bundles never count as real jobs."""
+    public_raw = None
+    if public_key is not None:
+        try:
+            public_raw = load_key(public_key)
+        except (OSError, ValueError) as e:
+            raise _die(f"cannot read public key: {e}")
+    try:
+        table = reputation(scan_bundles(bundles, public_raw))
+    except OSError as e:
+        raise _die(f"cannot scan bundles: {e}")
+    if as_json:
+        typer.echo(canonical_json(table.to_dict()).decode("utf-8"))
+    else:
+        for line in format_report(table):
+            typer.echo(line)
 
 
 if __name__ == "__main__":

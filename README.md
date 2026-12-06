@@ -175,6 +175,21 @@ Without verdict files echo judges return no verdict (their votes show as `failed
 - Usage errors, a bad repo or revision, an existing `--out` folder and an unreadable key or review file exit with code 2 and a one-line message.
 - `hallmarked keygen` refuses to overwrite existing key files (exit code 2).
 
+## Reputation and report
+
+`hallmarked report --bundles DIR [--public-key FILE] [--json]` scans DIR recursively for bundles, runs `verify` on each and builds reputation from the ones that pass. With `--public-key` every bundle must be signed by that key; without it a bundle is accepted on its own embedded signature (`self_attested`), so pin the key when the numbers matter. Bundles that fail `verify` are listed as skipped with the first failing stage and are never read. The report is computed only from your own bundles; nothing here is a live result until you run live jobs.
+
+What is counted, per model and rubric and per worker id (only reviewer attempt records and judge records from verified bundles):
+
+- first-attempt mechanical pass rate: the share of a worker's attempt-1 reviews that were mechanically acceptable (read from `checks/`);
+- fabricated-finding share: fabricated findings over all findings across all attempts;
+- judge agreement rate: per judge, the share of its first-round pairs where both judges agreed (equal, not `unsure`) with no second opinion;
+- tokens (sum) and latency (median `duration_ms` of agent run calls) from the `findings/` logs; missing data shows as `null` (`-` in text), never `0`.
+
+Canary and offline bundles never feed those numbers. A canary job (`hallmarked canary`) is listed as skipped with reason `canary` and contributes only to the separate canary section (worker canary: planted bugs found over planted; clean canary: share passed; judge canary: rejection rate), which also appears as `canary_pass_rate` on each model row. An `--allow-echo` job is listed as skipped with reason `offline` and contributes nothing. `--json` prints canonical JSON (sorted keys, rows sorted by model then worker id), so equal bundles give byte-equal output.
+
+Worker selection from a table is a library function, `hallmarked.reputation.select_workers(candidates, table, n)`: one slot always goes to the least-tested candidate (candidates with no history count as untested; ties by roster order), the others to the highest first-attempt pass rate. `n < 1` is a `ValueError`, and `n` at least the number of candidates returns all of them in roster order. The `review` command does not call it yet.
+
 ## Bundle layout
 
 ```
