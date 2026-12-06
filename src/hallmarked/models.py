@@ -82,15 +82,39 @@ class ReviewCheck(BaseModel):
     mechanically_acceptable: bool = False
 
 
+def _validation_text(exc: ValidationError) -> str:
+    """Stable across pydantic versions: only location and error type, no values, URLs or prose."""
+    parts = []
+    for err in exc.errors(include_url=False):
+        loc = ".".join(str(x) for x in err["loc"]) or "<root>"
+        text = f"{loc}: {err['type']}"
+        if err["type"] == "value_error":
+            msg = str(err.get("msg", ""))
+            for fixed in ("no_issues_found is true but findings is not empty",
+                          "line_end must be >= line_start"):
+                if fixed in msg:
+                    text += f" ({fixed})"
+        parts.append(text)
+    return "; ".join(parts)
+
+
 def parse_review(raw_text: str) -> tuple[Review | None, str | None]:
-    """Strictly parse a review: the whole text must be one JSON object. Never raises."""
+    """Strictly parse a review: the whole text must be one JSON object. Never raises.
+    The error text is stored in the check and re-compared byte-exact by verify, so it must not
+    depend on library versions."""
     try:
         data = json.loads(raw_text.strip())
-    except (ValueError, RecursionError) as exc:
-        return None, f"not a single JSON object: {exc}"
+    except json.JSONDecodeError as exc:
+        return None, f"not a single JSON object: invalid JSON at line {exc.lineno} column {exc.colno}"
+    except RecursionError:
+        return None, "not a single JSON object: nesting too deep"
+    except ValueError:
+        return None, "not a single JSON object: number too large"
     if not isinstance(data, dict):
-        return None, f"not a single JSON object: top level is {type(data).__name__}"
+        kind = {list: "list", str: "str", bool: "bool", int: "int", float: "float",
+                type(None): "null"}.get(type(data), "value")
+        return None, f"not a single JSON object: top level is {kind}"
     try:
         return Review.model_validate(data), None
     except ValidationError as exc:
-        return None, str(exc)
+        return None, _validation_text(exc)

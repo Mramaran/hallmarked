@@ -177,3 +177,15 @@ def test_deep_verify_detects_tree_ident_diff_changes(closed_bundle, snap):
 def test_deep_verify_git_error_is_failure(closed_bundle, tmp_path):
     fails = verify_deep(closed_bundle[0], tmp_path / "no-such-repo")
     assert fails and all(f.stage == "deep" for f in fails)
+
+
+def test_no_issues_with_findings_review_is_sealed_checked_and_verifies(tmp_path, snap, rubric):
+    import json
+    raw = json.dumps({"summary": "s", "no_issues_found": True, "findings": [
+        {"file": "a.py", "line_start": 2, "line_end": 2, "quote": "value = compute_total()",
+         "claim": "c", "severity": "nit"}]})
+    root, pub, _ = build_bundle(tmp_path / "ni", snap, rubric, review_json=raw)
+    rep = verify_bundle(root, pub)
+    assert rep.ok, rep.failures
+    chk = json.loads((root / "checks/w1.attempt1.json").read_text())
+    assert chk["schema_valid"] is False and "no_issues_found" in chk["schema_error"]
