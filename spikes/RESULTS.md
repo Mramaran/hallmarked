@@ -215,7 +215,7 @@ Duplicate searches: `gh issue list --repo openminion/openminion --state all --se
 |---|---|---|---|
 | 1. `Handoff` reports `ok: True` on failure; no approval/timeout/cancel passed | partly: `ok: True` is hard-coded and `run_state` is passed through; a target that raises propagates the exception (not `ok: True`); a target that refuses an over-long task returns `ok: True` with `run_state: completed`, because the runtime itself reports the refusal as completed. Approval drop not shown (needs a tool-calling model). `spikes/bug1_handoff_ok.py` | **yes: #774** ("Handoff cannot bound or approve the delegated target run") | none |
 | 2A. Recovery tries only the first JSON object | yes, with control (`spikes/bug2_structured_output.py` case A) | **yes: open PR #738** ("scan all balanced JSON object spans in Agent._coerce_output"); related #567, #803. First-object-only is the documented 0.1.x behaviour (`API_COMPATIBILITY.md:85-87`). | none |
-| 2B. `output_type=list[Model]` silently returns a list of characters | yes, with control (case B) | none found | `spikes/issues/output-type-list.md` |
+| 2B. `output_type=list[Model]` silently returns a list of characters | yes, with control (case B) | none found | `spikes/issues/output-type-list.md`; **filed as openminion/openminion#1004** (2026-12-06, user approved) |
 | 3. No public per-agent provider choice | still applies by reading: `Agent.__init__` has no provider parameter (`api/agent.py:69-84`) | none found | not drafted (no script) |
 | 4. `subagent()` deadline converted to a fixed duration once | still applies by reading: `_bounded_timeout_seconds(timeout_seconds, deadline_iso)` at creation (`api/handoff.py:294`) | none found | not drafted (no script) |
 | 5. Long prompts get a canned reply that then fails output validation | yes (S3 case 5: `This request is too long to start as a task: it has 13,201 characters`) | **yes: #804** ("... over 12,000 characters returns a canned 'restate the task' reply as a completed run") | none |
@@ -223,4 +223,4 @@ Duplicate searches: `gh issue list --repo openminion/openminion --state all --se
 | New: Ollama turn HTTP 500 "System message must be at the beginning" | yes (S2) | likely #483 (memory and self-awareness system segments emitted after the user turn); cause inferred, request not captured (S2) | none; S2 output could be added to #483 as a second symptom |
 | New: empty `mcp_publish.include_tools` publishes all 181 tools | yes (S6) | none found (issues and PRs) | `spikes/issues/mcp-publish-empty-include.md` (rewritten after review: policy still gates exec/write; not a security report) |
 
-Nothing has been filed, commented or posted. Each draft needs the user's explicit yes.
+Filed with the user's yes: #1004 (output_type list). Nothing else has been filed, commented or posted; each remaining draft needs the user's explicit yes.
