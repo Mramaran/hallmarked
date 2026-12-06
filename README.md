@@ -157,7 +157,7 @@ Agreement rule: two judges agree when their overall values are equal and not `un
 
 Human gate: with `--interactive` (stdin and stdout must be a terminal, otherwise exit code 2) each disputed finding is shown with file:lines, quote, claim, severity, the votes and why it is disputed, and you type exactly `uphold`, `reject` or `skip` (anything else asks again; end of input is `skip`). Decisions are recorded in `decisions/` and give `upheld_by_human` or `rejected_by_human`. Without `--interactive`, disputed findings stay disputed and the job exits with code 5. `verify` re-derives all of this at its `judging` stage.
 
-Output per judged finding: `WRITER#INDEX OUTCOME votes=J1:V,J2:V[,SECOND:V]` followed by the `[offline]`/`[reduced]` labels, then `final review: OUT/bundle/final_review.md`. Offline, echo judges need verdict files named by the judge call's output name, `JUDGE.WRITER.attemptN[.second].chunkK`:
+Output per judged finding: `WRITER#INDEX OUTCOME votes=J1:V,J2:V[,SECOND:V]`, where `V` is `uphold`, `reject`, `unsure` (the judge answered unsure) or `failed` (the judge produced no valid verdict for the finding), followed by the `[offline]`/`[reduced]` labels, then `final review: OUT/bundle/final_review.md`. Offline, echo judges need verdict files named by the judge call's output name, `JUDGE.WRITER.attemptN[.second].chunkK`:
 
 ```bash
 uv run hallmarked review ... --allow-echo --message-file w1=review.json --message-file w2=review.json \
@@ -165,7 +165,7 @@ uv run hallmarked review ... --allow-echo --message-file w1=review.json --messag
   --judge-message-file j1.w2.attempt1.chunk0=verdict.json --judge-message-file j2.w2.attempt1.chunk0=verdict.json
 ```
 
-Without verdict files echo judges return no verdict, every finding is disputed and the job exits 5. `rosters/example.yaml` has three echo judges (`j1`, `j2` and `j3`, the latter available as second opinion).
+Without verdict files echo judges return no verdict (their votes show as `failed`), every finding is disputed and the job exits 5. `rosters/example.yaml` has three echo judges (`j1`, `j2` and `j3`, the latter available as second opinion).
 
 ### Other options
 

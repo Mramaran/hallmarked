@@ -166,7 +166,7 @@ def _parse_judge_message_files(values: list[str]) -> dict[str, list[Path]]:
 
 
 def _vote_text(judge: str, vote: str | None) -> str:
-    return f"{judge}:{vote if vote else 'unsure'}"
+    return f"{judge}:{vote if vote else 'failed'}"
 
 
 def _finding_line(f: dict, labels: str) -> str:
