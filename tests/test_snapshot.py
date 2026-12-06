@@ -168,3 +168,25 @@ def test_changed_and_identifiers_are_cached_and_not_mutable_through_callers(snap
     ch = snap.changed()
     ch["a.py"].append((99, 100)); ch.pop("a.py")
     assert snap.changed()["a.py"] == [(1, 3)]
+
+
+def test_repo_owned_by_another_user_is_readable(make_repo, monkeypatch):
+    # git's own test hook makes every repo look owned by someone else ("dubious ownership").
+    repo, base, head = make_repo(BASE, HEAD)
+    monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+    snap = GitSnapshot(repo, base, head)
+    assert snap.head_sha == head
+    assert snap.read_lines("a.py")[1] == "    value = compute_total()"
+    assert snap.changed()["a.py"] == [(1, 3)]
+    assert "compute_total" in snap.identifiers()
+    good = "--- a/keep.py\n+++ b/keep.py\n@@ -1 +1 @@\n-KEEP = 1\n+KEEP = 2\n"
+    assert snap.patch_applies(good) is True
+
+
+def test_repo_owned_by_another_user_works_from_a_subfolder(make_repo, tmp_path, monkeypatch):
+    repo, base, head = make_repo(BASE, HEAD)
+    monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+    sub = repo / "sub"
+    sub.mkdir()
+    # Pointing at a subfolder still resolves to the same repository and must work.
+    assert GitSnapshot(sub, base, head).head_sha == head

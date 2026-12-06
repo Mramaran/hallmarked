@@ -168,9 +168,23 @@ def parse_changed(diff: str) -> dict[str, list[tuple[int, int]]]:
     return result
 
 
+def _repo_top(repo_dir: Path) -> Path:
+    """Folder git checks `safe.directory` against: the nearest ancestor holding `.git`,
+    or the folder itself (bare repository). Found without git, because asking git
+    would itself fail the ownership check."""
+    start = repo_dir.resolve()
+    for folder in (start, *start.parents):
+        if (folder / ".git").exists():
+            return folder
+    return start
+
+
 class GitSnapshot:
     def __init__(self, repo_dir: Path, base: str, head: str):
         self.repo_dir = Path(repo_dir)
+        # Global config is disabled (see _git_env), so a user's safe.directory entry would be
+        # lost; trust exactly the repository the caller named, through protected command-line config.
+        self._safe_dir = _repo_top(self.repo_dir).as_posix()
         self.head_sha = self._git("rev-parse", "--verify", f"{head}^{{commit}}").decode().strip()
         base_sha = self._git("rev-parse", "--verify", f"{base}^{{commit}}").decode().strip()
         self.base_sha = self._git("merge-base", base_sha, self.head_sha).decode().strip()
@@ -186,7 +200,8 @@ class GitSnapshot:
 
     def _git(self, *args: str, stdin: bytes | None = None, ok: tuple[int, ...] = (0,),
              cwd: Path | None = None) -> bytes:
-        argv = ["git", *(["-C", str(self.repo_dir)] if cwd is None else []), *args]
+        argv = ["git", *(["-C", str(self.repo_dir)] if cwd is None else []),
+                "-c", f"safe.directory={self._safe_dir}", *args]
         done = subprocess.run(argv, input=stdin, capture_output=True, cwd=cwd, check=False,
                               env=_git_env())
         if done.returncode not in ok:
