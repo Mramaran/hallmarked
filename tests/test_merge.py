@@ -42,11 +42,11 @@ def test_different_file_or_no_overlap_apart():
 
 
 def test_transitive_and_excluded():
-    a = item("w1", f(quote="a b c d e"), (1, 5))
-    b = item("w2", f(quote="a b c x y"), (5, 9))
-    c = item("w3", f(quote="a b c x y q"), (9, 12))
-    d = item("w4", f(quote="a b c d e"), (1, 5), outcome="disputed")
-    e = item("w5", f(quote="a b c d e"), (1, 5), outcome="rejected_by_judges")
+    a = item("w1", f(quote="aa bb cc dd ee"), (1, 5))
+    b = item("w2", f(quote="aa bb cc xx yy"), (5, 9))
+    c = item("w3", f(quote="aa bb cc xx yy qq"), (9, 12))
+    d = item("w4", f(quote="aa bb cc dd ee"), (1, 5), outcome="disputed")
+    e = item("w5", f(quote="aa bb cc dd ee"), (1, 5), outcome="rejected_by_judges")
     out = merge_findings([a, b, c, d, e])
     assert len(out) == 1 and out[0].found_by == ["w1", "w2", "w3"]
     assert merge_findings([d, e]) == []
@@ -81,9 +81,9 @@ def test_short_containment_does_not_merge():
 
 
 def test_chain_merges_with_union_range():
-    a = item("w1", f(quote="a b c d e"), (1, 5))
-    b = item("w2", f(quote="a b c x y"), (5, 9))
-    c = item("w3", f(quote="a b c x y q"), (9, 12))
+    a = item("w1", f(quote="aa bb cc dd ee"), (1, 5))
+    b = item("w2", f(quote="aa bb cc xx yy"), (5, 9))
+    c = item("w3", f(quote="aa bb cc xx yy qq"), (9, 12))
     out = merge_findings([a, b, c])
     assert len(out) == 1
     assert (out[0].line_start, out[0].line_end) == (1, 12)
@@ -109,3 +109,45 @@ def test_render_deterministic():
     assert json.dumps(r1[0], sort_keys=True) == json.dumps(r2[0], sort_keys=True)
     assert "a.py:10-12" in r1[1] and "found by" in r1[1] and "w2" in r1[1]
     assert r1[0]["job"] == meta
+
+
+# -- final fix I3: one finding per worker per group, every claim kept, short quotes never merge ------
+
+def test_two_workers_same_quote_different_claims_keep_both_claims():
+    a = item("w1", f(quote="x = foo(bar)", claim="foo is called without a timeout"))
+    b = item("w2", f(quote="x = foo(bar)", claim="bar may be None here"))
+    (m,) = merge_findings([a, b])
+    assert m.claims == [{"worker": "w1", "claim": "foo is called without a timeout"},
+                        {"worker": "w2", "claim": "bar may be None here"}]
+    data, text = render_final_review([m], {"id": "j"})
+    assert data["findings"][0]["claims"] == m.claims
+    assert "foo is called without a timeout" in text and "bar may be None here" in text
+
+
+def test_claims_follow_roster_order_not_alphabetical():
+    a = item("zeta", f(claim="first in roster"))
+    b = item("alpha", f(claim="second in roster"))
+    (m,) = merge_findings([a, b])
+    assert [c["worker"] for c in m.claims] == ["zeta", "alpha"]
+
+
+def test_same_worker_same_line_two_findings_stay_separate():
+    a = item("w1", f(quote="x = foo(bar)", claim="no timeout"), idx=0)
+    b = item("w1", f(quote="x = foo(bar)", claim="bar unchecked"), idx=1)
+    out = merge_findings([a, b])
+    assert len(out) == 2 and [m.claims[0]["claim"] for m in out] == ["no timeout", "bar unchecked"]
+
+
+def test_same_worker_never_joined_through_another_worker():
+    a = item("w1", f(quote="x = foo(bar)", claim="one"), idx=0)
+    b = item("w2", f(quote="x = foo(bar)", claim="two"))
+    c = item("w1", f(quote="x = foo(bar)", claim="three"), idx=1)
+    out = merge_findings([a, b, c])
+    assert len(out) == 2
+    assert all(len({x["worker"] for x in m.claims}) == len(m.claims) for m in out)
+
+
+def test_short_quote_inside_longer_one_does_not_merge():
+    a = item("w1", f(quote="return x"))
+    b = item("w2", f(quote="return x + y"))  # token overlap 2/2, but "return x" is under 12 chars
+    assert len(merge_findings([a, b])) == 2

@@ -8,7 +8,11 @@ from typing import NamedTuple
 from hallmarked.checks import normalize
 from hallmarked.models import Finding, Review
 
-UPHELD = ("upheld_by_judges", "upheld_by_human")
+UPHELD = frozenset({"upheld_by_judges", "upheld_by_human"})
+# Job statuses reached only after the judging phase finished (budget_exceeded and blocked are not).
+JUDGED_JOB_STATUSES = frozenset({"accepted", "rejected", "disputed"})
+MIN_QUOTE_TOKENS = 2
+MIN_QUOTE_CHARS = 12
 _SEVERITY_RANK = {"critical": 3, "major": 2, "minor": 1, "nit": 0}
 TOKEN_OVERLAP = 0.6
 
@@ -32,6 +36,7 @@ class MergedFinding:
     severity: str
     severity_reason: str
     found_by: list[str]
+    claims: list[dict]  # [{"worker", "claim"}] for every merged finding, roster order
 
 
 def _same_issue(a: MergedInput, b: MergedInput) -> bool:
@@ -44,18 +49,24 @@ def _same_issue(a: MergedInput, b: MergedInput) -> bool:
     if not qa or not qb:
         return False
     shorter = qa if len(qa) <= len(qb) else qb
-    if (qa in qb or qb in qa) and len(shorter.split()) >= 2 and len(shorter) >= 12:
+    if len(shorter.split()) < MIN_QUOTE_TOKENS or len(shorter) < MIN_QUOTE_CHARS:
+        return False  # a short quote matches too much by containment or token overlap
+    if qa in qb or qb in qa:
         return True
     ta, tb = set(qa.split()), set(qb.split())
     return len(ta & tb) / min(len(ta), len(tb)) >= TOKEN_OVERLAP
 
 
 def merge_findings(items: Sequence[MergedInput]) -> list[MergedFinding]:
-    """Items must already be in roster order; groups and their first claim follow that order.
-    Merging is transitive within a file: if A~B and B~C then A, B and C form one group
-    (union-find). The merged range is the union of the group's corrected ranges."""
+    """Items must already be in roster order; groups, their first claim and their claims list
+    follow that order. Merging is transitive within a file: if A~B and B~C then A, B and C form
+    one group (union-find), but a group never holds two findings of the same worker: a worker's
+    own findings are separate issues by its own account, so a union that would join two of them
+    is skipped (pairs are tried in order, so the result is deterministic). The merged range is
+    the union of the group's corrected ranges."""
     kept = [i for i in items if i.outcome in UPHELD]
     parent = list(range(len(kept)))
+    workers = [{it.worker} for it in kept]  # valid at each root
 
     def find(x: int) -> int:
         while parent[x] != x:
@@ -67,8 +78,10 @@ def merge_findings(items: Sequence[MergedInput]) -> list[MergedFinding]:
         for j in range(i + 1, len(kept)):
             if _same_issue(kept[i], kept[j]):
                 ri, rj = find(i), find(j)
-                if ri != rj:
-                    parent[max(ri, rj)] = min(ri, rj)
+                if ri != rj and not workers[ri] & workers[rj]:
+                    lo, hi = min(ri, rj), max(ri, rj)
+                    parent[hi] = lo
+                    workers[lo] |= workers[hi]
     groups: dict[int, list[MergedInput]] = {}
     for i, it in enumerate(kept):
         groups.setdefault(find(i), []).append(it)
@@ -82,7 +95,8 @@ def merge_findings(items: Sequence[MergedInput]) -> list[MergedFinding]:
             line_end=max(x.corrected_range[1] for x in g), quote=first.finding.quote,
             claim=first.finding.claim, severity=str(top.finding.severity),
             severity_reason=top.finding.severity_reason,
-            found_by=sorted({x.worker for x in g})))
+            found_by=sorted({x.worker for x in g}),
+            claims=[{"worker": x.worker, "claim": x.finding.claim} for x in g]))
     return out
 
 
@@ -115,7 +129,8 @@ def render_final_review(merged: Sequence[MergedFinding], job_meta: dict) -> tupl
         "job": dict(job_meta),
         "findings": [{"file": m.file, "line_start": m.line_start, "line_end": m.line_end,
                       "severity": m.severity, "claim": m.claim, "quote": m.quote,
-                      "severity_reason": m.severity_reason, "found_by": list(m.found_by)}
+                      "severity_reason": m.severity_reason, "found_by": list(m.found_by),
+                      "claims": [dict(c) for c in m.claims]}
                      for m in merged],
     }
     lines = ["# Final review", ""]
@@ -123,8 +138,9 @@ def render_final_review(merged: Sequence[MergedFinding], job_meta: dict) -> tupl
         lines.append(f"- {key}: {job_meta[key]}")
     lines += ["", f"{len(merged)} finding(s).", ""]
     for n, m in enumerate(merged, 1):
-        lines += [f"## {n}. {m.file}:{m.line_start}-{m.line_end} [{m.severity}]", "",
-                  m.claim, "", f"found by: {', '.join(m.found_by)}", ""]
+        lines += [f"## {n}. {m.file}:{m.line_start}-{m.line_end} [{m.severity}]", ""]
+        lines += [f"- {c['worker']}: {c['claim']}" for c in m.claims]
+        lines += ["", f"found by: {', '.join(m.found_by)}", ""]
     return data, "\n".join(lines)
 
 
