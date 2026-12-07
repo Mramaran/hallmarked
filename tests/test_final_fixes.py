@@ -354,7 +354,6 @@ def test_blocked_echo_bundle_is_not_counted(tmp_path, snap):
                   private_key=priv)
     assert res.status == "blocked"
     (facts,) = scan_bundles(tmp_path / "bundles", pub)
-    assert facts.skip_reason is None or not facts.counted
     assert not facts.counted
 
 

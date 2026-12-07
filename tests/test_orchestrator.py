@@ -275,7 +275,7 @@ def test_serial_provider_env_isolation_and_silent_crash(tmp_path, setup, monkeyp
     spec = json.loads((job / "specs" / "w1.attempt1.json").read_text())
     assert spec["turn_timeout_s"] == 70
     agents = json.loads((job / "homes" / "w1" / ".openminion" / "agents.json").read_text())
-    assert agents["runtime"]["agent_loop_max_steps"] == 20  # max(4, 60 // (3 workers * 1 attempt))
+    assert agents["runtime"]["agent_loop_max_steps"] == 17  # max(4, (60 - 3*3 reserve) // (3 workers * 1 attempt))
 
 
 def test_turn_timeout_floor_and_target_has_no_local_path(tmp_path, setup, monkeypatch):
