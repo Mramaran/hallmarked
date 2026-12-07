@@ -10,6 +10,9 @@ What this repository does today: it checks a review file against a local git rep
 |---|---|
 | Mechanical checks, evidence bundle, offline verify | implemented |
 | Live multi-model review on OpenMinion | implemented, not yet run live |
+| Judging (two judges, second opinion, human gate, merged final review) | implemented, offline only (echo); not yet run live |
+| Canaries (worker, clean, judge) | implemented, offline only (echo); not yet run live |
+| Reputation report | implemented, offline only (echo); not yet run live |
 
 The model-free core is the part that has been exercised end to end: you give it a review (a JSON file) and a git repository, it checks every finding against the code, writes a signed bundle, and `verify` re-checks that bundle offline. It makes no network calls and calls no model.
 
@@ -139,9 +142,9 @@ Live form, for a roster with at least two different models on two different prov
 uv run hallmarked review --pr openminion/openminion#123 --roster my-roster.yaml --out jobs/pr123 --key keys/hallmarked.key
 ```
 
-Exit codes: 0 `accepted`, 1 `rejected`, 5 `disputed`, 3 `blocked` (roster rules, reading the snapshot from git, or a preflight failed; no review turn ran), 4 `budget_exceeded`, 2 usage or setup errors. Budgets: `--max-model-calls`, `--max-tokens`, `--wall-clock-s`. Each worker home's `runtime.agent_loop_max_steps` is set to `max(4, max_model_calls // (workers * max_attempts))`. `--worker-timeout-s` (default 900) kills a worker attempt; its model turn gets that minus 30 seconds (at least 30). If the orchestrator itself fails unexpectedly, the command prints one `job failed: ...` line and exits 2; it says whether a bundle was started (then incomplete and will not verify) or the job failed before the bundle was created.
+Exit codes: 0 `accepted`, 1 `rejected`, 5 `disputed`, 3 `blocked` (roster rules, reading the snapshot from git, or a preflight failed; no review turn ran), 4 `budget_exceeded`, 2 usage or setup errors, 130 interrupted (Ctrl-C, for example at the `--interactive` prompt: the command prints `interrupted; bundle at OUT/bundle is incomplete` and that bundle will not verify). Budgets: `--max-model-calls`, `--max-tokens`, `--wall-clock-s`. A judge call reserve of 3 model calls per reviewer (two judge calls and one second opinion per review; `Budgets.judge_call_reserve` overrides it) is kept back for judging: each worker home's `runtime.agent_loop_max_steps` is set to `max(4, (max_model_calls - reserve) // (workers * max_attempts))`, and a revision attempt is not launched when the calls already used plus a full turn for it and for every attempt still running could reach into the reserve (the worker keeps its last attempt and judging still runs). With the defaults (60 calls, 2 workers, 2 attempts) the reviewers can use at most 52 calls and the reserve is 6. `--worker-timeout-s` (default 900) kills a worker attempt; its model turn gets that minus 30 seconds (at least 30). If the orchestrator itself fails unexpectedly, the command prints one `job failed: ...` line and exits 2; it says whether a bundle was started (then incomplete and will not verify) or the job failed before the bundle was created.
 
-Preflight cost: before any review turn, every worker home runs `openminion doctor --check-turn`, which makes one real (paid, for a live provider) model turn per worker. These turns are not counted in the budgets. `--preflight-timeout-s` (default 600) bounds each one; the Portal can be slow.
+Preflight cost: before any review turn, every worker home runs `openminion doctor --check-turn`, which makes one real (paid, for a live provider) model turn per home. The homes are each reviewer's, each judge's (`homes/<id>.judge`) and the `homes/<id>.judge` of every reviewer that the roster can pick as a second opinion; worker processes never prepare a judge home themselves. These turns are not counted in the budgets. `--preflight-timeout-s` (default 600) bounds each one; the Portal can be slow.
 
 Each OpenMinion process (setup, preflight, worker) gets a cleaned environment: no inherited `OPENMINION_*` variable except its own `OPENMINION_HOME`, and no credential variable of a provider other than its own (names from OpenMinion's setup catalog).
 
@@ -151,11 +154,17 @@ Limitation: with `--pr`, the base is the remote's default branch unless you pass
 
 After the reviewers finish, every finding whose mechanical status is `upheld` or `misplaced` is judged; a judge never overturns a mechanical failure. Two judges (different models from the writer and from each other, on different providers unless the job is offline) each answer the rubric's questions per finding and give an overall verdict. They see only the finding data (file, lines, quote, claim, severity, reason, symbols), never the writer, its model or other reviews. Every reply is recorded in `replies/` and sealed in `verdicts/` before it is parsed.
 
-Verdict format: JSON `{"verdicts": [{"finding_index": N, "overall": "uphold|reject|unsure", "criteria": [{"result": "pass|fail|unsure", "reason": "..."}, ...]}]}`, one entry per finding index of the call and one criterion per rubric question. Invalid JSON, unknown or missing indexes and wrong criteria counts make that judge `unsure` for the affected findings, never a pass.
+Judge homes run with OpenMinion memory turned off (`runtime.memory_enabled` and `runtime.memory_dynamic_retrieval_enabled` are `false`), and every judge call is a fresh session, so nothing from an earlier call reaches a judge. `job.json` records `judge_skill_sha256`, the SHA-256 of the rubric's `judge/SKILL.md`, so a bundle says which judge instructions were used.
+
+Roster rules for judging: every worker needs an eligible judge pair (two judges whose models differ from the worker's and from each other, on different providers unless offline), otherwise the job is `blocked` with `no eligible judge pair for worker <id>`. A worker whose pair leaves no eligible second opinion only gets a warning, `no eligible second opinion for worker <id>; splits go to the human gate`: `review` prints it as `roster warning: ...` and `job.json` records it in `roster_warnings`. The practical minimum for a live roster is three judge models plus a fourth model for second opinions (a judge or another reviewer).
+
+Verdict format: JSON `{"verdicts": [{"finding_index": N, "overall": "uphold|reject|unsure", "criteria": [{"result": "pass|fail|unsure", "reason": "..."}, ...]}]}`, one entry per finding index of the call and one criterion per rubric question. Invalid JSON, unknown or missing indexes and wrong criteria counts make that judge `unsure` for the affected findings, never a pass. Validation is strict per call: a reply that is not valid verdict JSON as a whole (for example one malformed entry, such as a criterion result outside `pass|fail|unsure`) makes that judge call count as `unsure` for every finding in it.
 
 Agreement rule: two judges agree when their overall values are equal and not `unsure`; the finding is then `upheld_by_judges` or `rejected_by_judges`. Otherwise a second opinion (a model that is neither judge's nor the writer's) votes, and two equal non-`unsure` votes out of three settle it. A finding is `disputed` when no two votes match, the second opinion fails, no eligible judge pair or second opinion exists, or its severity is `critical` and the voting judges are not unanimous.
 
-Human gate: with `--interactive` (stdin and stdout must be a terminal, otherwise exit code 2) each disputed finding is shown with file:lines, quote, claim, severity, the votes and why it is disputed, and you type exactly `uphold`, `reject` or `skip` (anything else asks again; end of input is `skip`). Decisions are recorded in `decisions/` and give `upheld_by_human` or `rejected_by_human`. Without `--interactive`, disputed findings stay disputed and the job exits with code 5. `verify` re-derives all of this at its `judging` stage.
+Merging: upheld findings of different workers that point at the same issue (same file, overlapping lines, and one quote containing the other or sharing at least 60% of its words; the shorter quote must have at least 2 words and 12 characters) are listed once in the final review, with every worker credited in `found_by` and each worker's own claim kept in `claims` (roster order). Two findings of the same worker are never merged.
+
+Human gate: with `--interactive` (stdin and stdout must be a terminal, otherwise exit code 2) each disputed finding is shown with file:lines, quote, claim, severity, the votes and why it is disputed, and you type exactly `uphold`, `reject` or `skip` (anything else asks again; end of input is `skip`; Ctrl-C aborts the job with exit code 130). Decisions are recorded in `decisions/` and give `upheld_by_human` or `rejected_by_human`. Without `--interactive`, disputed findings stay disputed and the job exits with code 5. `verify` re-derives all of this at its `judging` stage.
 
 Output per judged finding: `WRITER#INDEX OUTCOME votes=J1:V,J2:V[,SECOND:V]`, where `V` is `uphold`, `reject`, `unsure` (the judge answered unsure) or `failed` (the judge produced no valid verdict for the finding), followed by the `[offline]`/`[reduced]` labels, then `final review: OUT/bundle/final_review.md`. Offline, echo judges need verdict files named by the judge call's output name, `JUDGE.WRITER.attemptN[.second].chunkK`:
 
@@ -166,6 +175,16 @@ uv run hallmarked review ... --allow-echo --message-file w1=review.json --messag
 ```
 
 Without verdict files echo judges return no verdict (their votes show as `failed`), every finding is disputed and the job exits 5. `rosters/example.yaml` has three echo judges (`j1`, `j2` and `j3`, the latter available as second opinion).
+
+### The `canary` command
+
+`hallmarked canary --kind KIND --roster ROSTER --out OUT [--key KEY] [--allow-echo ...]` runs a known-answer job on a small repository that Hallmarked builds itself (fixed commits, so the SHAs never change) and writes an ordinary bundle with `canary.json` holding the scores:
+
+- `worker`: the head has planted bugs; each worker scores one per planted range covered by an upheld finding, and upheld findings elsewhere count as false positives;
+- `clean`: the same repository with the bugs fixed; a worker passes when its final review says `no_issues_found` and none of its findings ends upheld;
+- `judge`: no reviewer runs; every roster worker's attempt 1 is a canned review whose quotes are real but whose claims are wrong or whose severity is inflated, and each judge scores by rejecting its findings. The judge canary currently calls each judge once per roster worker (the same canned review is judged per worker).
+
+Exit codes: 0 when the run completed (`accepted`, `rejected` and also `disputed`: the scores are the result, not the job status), 3 `blocked`, 4 `budget_exceeded`, 2 usage or setup errors. An echo run (`--allow-echo`, with `--message-file`/`--judge-message-file` as for `review`) is marked offline and every printed line ends with ` [offline]`. `job.json` records `canary` (the kind) and `canary_plan` (SHAs and planted ranges); canary bundles never count as real jobs in `report`.
 
 ### Other options
 
@@ -186,7 +205,7 @@ What is counted, per model and rubric and per worker id (only reviewer attempt r
 - judge agreement rate: per judge, the share of its first-round pairs where both judges agreed (equal, not `unsure`) with no second opinion;
 - tokens (sum) and latency (median `duration_ms` of agent run calls) from the `findings/` logs; missing data shows as `null` (`-` in text), never `0`.
 
-Canary and offline bundles never feed those numbers. An offline (`--allow-echo`) job, canary or not, is listed as skipped with reason `offline` and contributes nothing. A live canary job (`hallmarked canary`) is listed as skipped with reason `canary` and contributes only to the separate canary section (worker canary: planted bugs found over planted; clean canary: share passed; judge canary: rejection rate), which also appears as `canary_pass_rate` on each model row. `--json` prints canonical JSON (sorted keys, rows sorted by model then worker id), so equal bundles give byte-equal output.
+Canary, offline and blocked bundles never feed those numbers. An offline (`--allow-echo`) job or any job whose roster lists an echo worker or judge, canary or not, is listed as skipped with reason `offline` and contributes nothing; a blocked job is skipped with reason `blocked`. A live canary job (`hallmarked canary`) is listed as skipped with reason `canary` and contributes only to the separate canary section (worker canary: planted bugs found over planted; clean canary: share passed; judge canary: rejection rate), which also appears as `canary_pass_rate` on each model row. `--json` prints canonical JSON (sorted keys, rows sorted by model then worker id), so equal bundles give byte-equal output.
 
 Worker selection from a table is a library function, `hallmarked.reputation.select_workers(candidates, table, n)`: one slot always goes to the least-tested candidate (candidates with no history count as untested; ties by roster order), the others to the highest first-attempt pass rate. `n < 1` is a `ValueError`, and `n` at least the number of candidates returns all of them in roster order. History is keyed by model and worker id, not yet by rubric, and with `n = 1` the single slot is the exploration slot. The `review` command does not call it yet.
 
@@ -194,7 +213,9 @@ Worker selection from a table is a library function, `hallmarked.reputation.sele
 
 ```
 job.json                      job id, checks version, rubric and its hash, target (no local paths);
-                              review bundles also: roster, budgets, openminion_version, offline, reduced
+                              review bundles also: roster, budgets, openminion_version, offline, reduced,
+                              roster_warnings, judging_version, judge_skill_sha256, canned_reviews;
+                              canary bundles also: canary (the kind) and canary_plan
 snapshot/meta.json            resolved base and head SHAs, changed line ranges
 snapshot/pr.diff              the diff that was reviewed
 snapshot/tree.txt             file list at head
@@ -214,6 +235,14 @@ preflight/<worker>.json         the worker home's `doctor --check-turn` result
 feedback/<worker>.attemptN.json the revision feedback sent with attempt N (N >= 2)
 findings/<worker>.json          the worker's OpenMinion call log; findings/orchestrator.json the job's own
 result.json                     job status, reasons, budget use and the per-review summary
+                                (finished jobs also: outcomes, accepted_reviews)
+replies/<judge call>.json       the raw judge reply; the call name is JUDGE.WRITER.attemptN[.second].chunkK
+verdicts/<judge call>.json      the verdict text extracted from that reply, sealed before it is parsed
+decisions/<writer>.attemptN.fI.json  a human decision on disputed finding I
+judging.json                    judging version, judge calls (indexes, errors), votes, outcomes and reasons
+final_review.json, final_review.md  the merged final review (found_by and each worker's claim)
+canary.json                     canary bundles only: the scores
+preflight/<id>.judge.json       the doctor result of a judge home (also for a reviewer used as second opinion)
 ```
 
 In `job.json` the target is `{repo (folder name only), base, head, base_sha, head_sha}` for `--repo` and `{remote_url, pr, base_branch, base_sha, head_sha}` for `--pr`.
@@ -227,11 +256,14 @@ For a bundle whose `job.json` records a `judging_version` (every job run by `hal
 - every `replies/` record re-extracts to exactly its sealed review or verdict text, and every sealed text has a reply;
 - `result.json` `models` match the roster, and its `reviews` summaries match the stored checks (one per sealed attempt);
 - for a finished job (`accepted`, `rejected`, `disputed`): the roster passes the roster rules with `offline` and `reduced` exactly as `job.json` records them; every roster worker has attempt 1, attempts are contiguous, none follows a mechanically acceptable attempt and none exceeds `max_attempts`; judge assignment, verdict parsing, second-opinion choice, the decision rule and the recorded decisions give `judging.json` (calls, votes, outcomes, reasons) byte for byte; the merged final review gives `final_review.json` and `final_review.md` byte for byte; and `status`, `reasons`, `outcomes` and `accepted_reviews` in `result.json` recompute;
-- a job that ended `blocked` or `budget_exceeded` has no `judging.json`, `final_review.*` or `decisions/` (and `budget_exceeded` names what stopped it).
+- a job that ended `budget_exceeded` also passes the roster rules exactly as `job.json` records them, and its attempts are contiguous with none after a mechanically acceptable one and none over `max_attempts` (a worker may have no attempt at all: it was never launched before the stop);
+- `roster_warnings` in `job.json` equals what the roster rules give, and `judge_skill_sha256` is a SHA-256 hex digest (verify cannot re-hash the rubric file offline; it is `null` only in a job blocked for a missing judge skill);
+- a job that ended `blocked` or `budget_exceeded` has no `judging.json`, `final_review.*` or `decisions/` (and `budget_exceeded` names what stopped it);
+- canary bundles: `canary` is a known kind, `canary_plan` equals the fixed plan for that kind (SHAs and planted ranges), the target's SHAs equal the plan's, `canned_reviews` is true exactly for the judge canary, and `canary.json` exists exactly for a finished canary job and equals the score re-derived from the bundle's own records.
 
 So a changed vote, decision, outcome, merged finding, roster verdict, dropped review or status fails at `judging` even when the rest of the bundle was re-signed consistently. An unknown `judging_version` is a failure; bundles without one (the model-free `check` command, older bundles) skip the stage and verify as before.
 
-What is not re-derived, because it records what happened at run time: the budget counters in `result.json` (`model_calls`, `tokens`, `elapsed_s`, `stopped_by`) and error texts (each judge call's `error`, each review summary's `error`, `reasons` of a blocked or budget-stopped job). Votes and statuses never depend on them. `preflight/`, `feedback/` and `findings/` are logs covered only by their hashes and the signature. A human decision is taken as recorded: `verify` proves it was applied to a finding that was really disputed, not that a person typed it.
+What is not re-derived, because it records what happened at run time: the budget counters in `result.json` (`model_calls`, `tokens`, `elapsed_s`) and which budget `stopped_by` names (verify checks only that a `budget_exceeded` job names one and a finished job names none), and error texts (each judge call's `error`, each review summary's `error`, `reasons` of a blocked or budget-stopped job). Votes and statuses never depend on them. `preflight/`, `feedback/` and `findings/` are logs covered only by their hashes and the signature. A human decision is taken as recorded: `verify` proves it was applied to a finding that was really disputed, not that a person typed it.
 
 The stated limit: whoever holds the signing key can rewrite a whole bundle, rebuild the chain and sign it again. Pinning the public key tells you who signed, not that the signer was honest. The second anchor is committed git history: commit the bundle (and the public key) and later changes show up as history. `--deep` additionally ties the snapshot to a repository you have on disk.
 
@@ -239,7 +271,7 @@ The stated limit: whoever holds the signing key can rewrite a whole bundle, rebu
 
 ```bash
 uv sync
-uv run pytest -v                      # fast suite (about 40 s)
+uv run pytest -v                      # fast suite (about 70 s)
 HALLMARKED_SLOW=1 uv run pytest -v    # full suite, including tests that start real OpenMinion processes (about 12 min)
 ```
 
