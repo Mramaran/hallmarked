@@ -30,8 +30,9 @@ from hallmarked.bundle import BundleWriter
 from hallmarked.checks import CHECKS_VERSION, check_review
 from hallmarked.findings import FindingsLog, openminion_version, scrub
 from hallmarked.judging import (HUMAN_DECISIONS, JUDGING_VERSION, VERDICT_KEY, JudgeCall,
-                                JudgedFinding, ReviewRecord, apply_human_decision, call_info,
-                                call_votes, plan_first_round, plan_second_round, settle)
+                                JudgedFinding, ReviewRecord, apply_human_decision, assign_judges,
+                                call_info, call_votes, pick_second_opinion, plan_first_round,
+                                plan_second_round, settle)
 from hallmarked.merge import assemble_final, job_status
 from hallmarked.models import ReviewCheck, parse_review
 from hallmarked.reply import extract_json_text, extract_review_text, record_judge_reply, record_reply
@@ -95,9 +96,6 @@ class _Run:
     started: float
     log_fh: Any
     name: str  # output, spec and log file stem
-
-
-_JudgeCall = JudgeCall  # name kept for existing callers
 
 
 @dataclass
@@ -203,21 +201,39 @@ class _Job:
         return JobResult(status=status, bundle_root=writer.root, root_hash=root_hash,
                          reviews=list(self.summaries))
 
-    def _preflight_all(self, writer: BundleWriter, reviewers: bool = True) -> list[str]:
-        """prepare_home + preflight for every reviewer home and every judge home (homes/<id>.judge),
-        at most PREPARE_THREADS at once and within each provider's concurrency limit; results are
-        recorded in roster order (reviewers, then judges) so the bundle does not depend on timing."""
-        max_steps = max_steps_for(self.budgets, len(self.roster.workers))
-        homes = ([(w, self.job_dir / "homes" / w.id, self.rubric_dir) for w in self.roster.workers]
-                 if reviewers else [])
-        homes += [(j, self.judge_home(j), self.judge_skill_dir) for j in self.roster.judges]
-        limits = {p: threading.Semaphore(self.roster.concurrency_for(p)) for p in {w.provider for w, _, _ in homes}}
+    def second_opinion_reviewers(self) -> list[WorkerSpec]:
+        """Reviewers that pick_second_opinion returns for some writer of this roster (roster order):
+        their homes/<id>.judge must be prepared before any judging call runs."""
+        pool = [*self.roster.judges, *self.roster.workers]
+        judge_ids = {j.id for j in self.roster.judges}
+        picked: set[str] = set()
+        for w in self.roster.workers:
+            pair = assign_judges(w.model, list(self.roster.judges), allow_same_provider=self.offline)
+            second = pick_second_opinion(w.model, pair, pool) if pair is not None else None
+            if second is not None and second.id not in judge_ids:
+                picked.add(second.id)
+        return [w for w in self.roster.workers if w.id in picked]
 
-        def one(w: WorkerSpec, home: Path, skill_dir: Path) -> dict:
+    def _preflight_all(self, writer: BundleWriter, reviewers: bool = True) -> list[str]:
+        """prepare_home + preflight for every reviewer home, every judge home (homes/<id>.judge) and
+        the judge home of every reviewer that can be a second opinion, at most PREPARE_THREADS at
+        once and within each provider's concurrency limit; results are recorded in that order
+        (preflight/<id>.json, preflight/<id>.judge.json for a reviewer's judge home) so the bundle
+        does not depend on timing. Worker processes never prepare a judge home themselves."""
+        max_steps = max_steps_for(self.budgets, len(self.roster.workers))
+        homes = ([(w, self.job_dir / "homes" / w.id, self.rubric_dir, "reviewer", w.id)
+                  for w in self.roster.workers] if reviewers else [])
+        homes += [(j, self.judge_home(j), self.judge_skill_dir, "judge", j.id) for j in self.roster.judges]
+        homes += [(w, self.judge_home(w), self.judge_skill_dir, "judge", f"{w.id}.judge")
+                  for w in self.second_opinion_reviewers()]
+        limits = {p: threading.Semaphore(self.roster.concurrency_for(p)) for p in {h[0].provider for h in homes}}
+
+        def one(w: WorkerSpec, home: Path, skill_dir: Path, role: str, _record: str) -> dict:
             with limits[w.provider]:
                 try:
                     with self.log.call("setup", "prepare_home", w.provider, w.model):
-                        prepare_home(home, w.provider, w.model, skill_dir, log=self.log, max_steps=max_steps)
+                        prepare_home(home, w.provider, w.model, skill_dir, log=self.log, max_steps=max_steps,
+                                     role=role)
                 except Exception as exc:  # noqa: BLE001 - becomes a blocked reason, never a crash
                     return {"ok": False, "summary": {}, "failed_checks": [],
                             "reason": scrub(f"prepare_home failed: {type(exc).__name__}: {exc}")[:_ERR_MAX]}
@@ -230,10 +246,10 @@ class _Job:
             futures = [pool.submit(one, *item) for item in homes]
             results = [f.result() for f in futures]
         reasons = []
-        for (w, _, _), result in zip(homes, results):
-            writer.add_json(f"preflight/{w.id}.json", result, kind="preflight")
+        for (_, _, _, _, record), result in zip(homes, results):
+            writer.add_json(f"preflight/{record}.json", result, kind="preflight")
             if not result.get("ok"):
-                reasons.append(f"preflight failed for {w.id}: {result.get('reason') or 'not ok'}")
+                reasons.append(f"preflight failed for {record}: {result.get('reason') or 'not ok'}")
         return reasons
 
     # -- worker processes ----------------------------------------------------
@@ -249,14 +265,14 @@ class _Job:
             writer.add_json(f"feedback/{w.id}.attempt{attempt}.json", {"feedback": feedback}, kind="feedback")
         return self._spawn(w, attempt, f"{w.id}.attempt{attempt}", spec)
 
-    def _launch_judge(self, call: _JudgeCall) -> _Run:
+    def _launch_judge(self, call: JudgeCall) -> _Run:
         j = call.judge
         files = self.message_files.get(call.name) or []
         spec = {"job_dir": str(self.job_dir), "worker": j.id, "attempt": 1, "provider": j.provider,
                 "model": j.model, "rubric_dir": str(self.rubric_dir), "skill_dir": str(self.judge_skill_dir),
                 "role": "judge", "message": call.message, "out_name": call.name, "feedback": None,
                 "message_file": str(files[0]) if files else None,
-                "home": str(self.judge_home(j)),
+                "home": str(self.judge_home(j)), "home_prepared": True,
                 "turn_timeout_s": turn_timeout_for(self.budgets.worker_timeout_s)}
         return self._spawn(j, 1, call.name, spec)
 
@@ -389,7 +405,7 @@ class _Job:
         return stopped_by
 
     # -- judging ---------------------------------------------------------------
-    def _seal_verdict(self, writer: BundleWriter, call: _JudgeCall, reply: str,
+    def _seal_verdict(self, writer: BundleWriter, call: JudgeCall, reply: str,
                       error: str | None) -> tuple[dict[int, str | None], dict]:
         """Record the raw reply and seal the extracted verdict, then (only then) parse it.
         A failed call or a verdict missing, duplicating or garbling an index gives None for that
@@ -399,13 +415,13 @@ class _Job:
         votes, parse_error = call_votes(call, text, len(self.rubric.judge_questions))
         return votes, call_info(call, error, parse_error)
 
-    def _run_judge_calls(self, writer: BundleWriter, calls: list[_JudgeCall],
+    def _run_judge_calls(self, writer: BundleWriter, calls: list[JudgeCall],
                          results: dict[str, dict[int, str | None]], infos: list[dict]) -> str | None:
         pending = list(calls)
-        running: list[tuple[_Run, _JudgeCall]] = []
+        running: list[tuple[_Run, JudgeCall]] = []
         stopped_by = None
 
-        def record(run: _Run, call: _JudgeCall, killed: str | None) -> None:
+        def record(run: _Run, call: JudgeCall, killed: str | None) -> None:
             run.log_fh.close()
             reply, error = self._outcome(run, killed)
             results[call.name], info = self._seal_verdict(writer, call, reply, error)
@@ -514,8 +530,9 @@ class _Job:
 def run_judging(job: _Job, writer: BundleWriter, reviews: list[ReviewRecord],
                 decide_fn: Callable[[dict], str | None] | None = None) -> JudgingResult:
     """The judging phase on reviews already sealed and checked in `writer` (also used without
-    reviewer workers, e.g. by the judge canary). Judge homes must be prepared (run_job does it in
-    preflight; a worker process prepares a missing home itself)."""
+    reviewer workers, e.g. by the judge canary). Every judge home, including the .judge home of a
+    reviewer that can be a second opinion, must already be prepared (run_job does it in
+    _preflight_all); judge worker processes only check that it is."""
     return job.judge(writer, reviews, decide_fn)
 
 

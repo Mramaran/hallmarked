@@ -17,7 +17,7 @@ from hallmarked.snapshot import (SnapshotSource, apply_check, is_safe_path, norm
                                  patch_touched_paths)
 
 _WORKER_RE = re.compile(r"[A-Za-z0-9_-]+")
-_VERDICT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_VERDICT_NAME_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")  # roster ids may start with _ or -
 _OWNED_PREFIXES = ("snapshot/", "reviews/", "checks/", "verdicts/")
 _RESERVED = frozenset({"job.json", "ledger.jsonl", "manifest.json"})
 

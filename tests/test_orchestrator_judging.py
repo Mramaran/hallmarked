@@ -274,7 +274,7 @@ def _job(tmp_path, snap, priv, ros, budgets=Budgets()):
 
 
 def test_reviewer_as_second_opinion_never_uses_its_reviewer_home(tmp_path, setup, monkeypatch):
-    from hallmarked.orchestrator import _JudgeCall
+    from hallmarked.judging import JudgeCall as _JudgeCall
     snap, priv, pub, _ = setup
     job, writer = _job(tmp_path, snap, priv, roster(["w1", "w2"], ["j1", "j2"]))
     seen = {}

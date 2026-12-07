@@ -6,6 +6,7 @@ The spec is JSON written by the orchestrator:
   job_dir, worker, attempt, provider, model, repo_dir, base_sha, head_sha,
   rubric_dir, skill_dir (str|null; folder whose SKILL.md is the instructions, default rubric_dir),
   home (str|null; absolute <job_dir>/homes/<id>[.judge], default <job_dir>/homes/<worker>),
+  home_prepared (bool; the orchestrator already prepared the home: the worker only checks its marker),
   role ("reviewer" default | "judge"), message (str; the whole message of a judge), out_name (str|null;
   output file stem, default <worker>.attempt<n>), feedback (str|null), message_file (str|null; offline test hook,
   its text is the whole message), turn_timeout_s (float|null; passed to agent.run).
@@ -35,6 +36,8 @@ _CLI_TIMEOUT_S = 600
 _ERR_TAIL = 1500
 FEEDBACK_MAX = 4000
 _TRUNCATED = "\n[feedback truncated]"
+ROLES = ("reviewer", "judge")
+JUDGE_RUNTIME = {"memory_enabled": False, "memory_dynamic_retrieval_enabled": False}
 # Used when OpenMinion's setup catalog cannot be imported.
 _FALLBACK_CREDENTIAL_ENV = {
     "openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "openrouter": "OPENROUTER_API_KEY",
@@ -126,9 +129,12 @@ def _read_marker(home: Path) -> dict:
 
 
 def prepare_home(home: Path, provider: str, model: str, rubric_dir: Path,
-                 log: FindingsLog | None = None, max_steps: int | None = None) -> None:
+                 log: FindingsLog | None = None, max_steps: int | None = None,
+                 role: str = "reviewer") -> None:
     """Idempotent: config init, provider setup (not for echo) and skill ingest/admit, once per home.
-    With `max_steps`, runtime.agent_loop_max_steps in the home's agents.json is set to it.
+    With `max_steps`, runtime.agent_loop_max_steps in the home's agents.json is set to it. For
+    role "judge", runtime.memory_enabled and memory_dynamic_retrieval_enabled are set to false so
+    no memory from an earlier call reaches a judge.
 
     The marker records only real providers (echo runs no setup), so a home first prepared
     with echo can later be set up for a real provider; the reverse is refused.
@@ -151,8 +157,12 @@ def prepare_home(home: Path, provider: str, model: str, rubric_dir: Path,
         run("setup", "setup", ["setup", "--no-chat", "--provider", provider, "--model", model])
         marker = {**marker, "provider": provider, "model": model}
         _write_marker(home, marker)
+    if role not in ROLES:
+        raise WorkerSetupError(f"unknown worker role {role!r}")
     if max_steps is not None:
         _set_max_steps(home, max_steps)
+    if role == "judge":
+        _set_runtime(home, JUDGE_RUNTIME)
     if marker.get("skill_sha256") == skill_sha and marker.get("skill_version_hash"):
         return
 
@@ -187,6 +197,11 @@ def _write_marker(home: Path, data: dict) -> None:
 def _set_max_steps(home: Path, max_steps: int) -> None:
     if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
         raise WorkerSetupError(f"max_steps must be a positive integer, got {max_steps!r}")
+    _set_runtime(home, {"agent_loop_max_steps": max_steps})
+
+
+def _set_runtime(home: Path, values: dict) -> None:
+    """Set runtime.<key> in the home's agents.json; system.runtime.<key> would override it, so it is removed."""
     path = home / ".openminion" / "agents.json"
     try:
         cfg = json.loads(path.read_text(encoding="utf-8"))
@@ -194,10 +209,11 @@ def _set_max_steps(home: Path, max_steps: int) -> None:
         raise WorkerSetupError(f"cannot read {path}: {type(exc).__name__}: {exc}") from exc
     if not isinstance(cfg, dict) or not isinstance(cfg.setdefault("runtime", {}), dict):
         raise WorkerSetupError(f"{path} has no runtime object")
-    cfg["runtime"]["agent_loop_max_steps"] = max_steps
+    cfg["runtime"].update(values)
     system_runtime = (cfg.get("system") or {}).get("runtime") if isinstance(cfg.get("system"), dict) else None
     if isinstance(system_runtime, dict):
-        system_runtime.pop("agent_loop_max_steps", None)  # system.runtime would override runtime
+        for key in values:
+            system_runtime.pop(key, None)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     os.replace(tmp, path)
@@ -231,7 +247,6 @@ def build_message(feedback: str | None, message_file: str | None) -> str:
     return f"{SKILL_MESSAGE}\n\n{feedback}"
 
 
-ROLES = ("reviewer", "judge")
 
 
 def _skill_dir(spec: dict) -> Path:
@@ -240,7 +255,7 @@ def _skill_dir(spec: dict) -> Path:
 
 def out_name(spec: dict) -> str:
     name = spec.get("out_name") or f"{spec['worker']}.attempt{int(spec['attempt'])}"
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", name):
         raise WorkerSetupError(f"unsafe out_name {name!r}")
     return name
 
@@ -282,6 +297,13 @@ def home_for(spec: dict) -> Path:
     return path
 
 
+def _require_prepared(home: Path, skill_dir: Path) -> None:
+    skill_sha = hashlib.sha256((skill_dir / "SKILL.md").read_text(encoding="utf-8").encode("utf-8")).hexdigest()
+    marker = _read_marker(home)
+    if marker.get("skill_sha256") != skill_sha or not marker.get("skill_version_hash"):
+        raise WorkerSetupError(f"home {home.name} is not prepared for this skill (the orchestrator prepares it)")
+
+
 def run_spec(spec: dict, record: dict) -> None:
     job_dir = Path(spec["job_dir"])
     worker, attempt = spec["worker"], int(spec["attempt"])
@@ -292,7 +314,11 @@ def run_spec(spec: dict, record: dict) -> None:
     log = FindingsLog(job_dir / "findings" / f"{worker}.jsonl")
 
     args = agent_arguments(spec)  # validates the role and message before any setup call
-    prepare_home(home, provider, model, _skill_dir(spec), log=log)
+    role = spec.get("role") or "reviewer"
+    if spec.get("home_prepared"):  # run_job prepared and preflighted it; never prepare it here (no races)
+        _require_prepared(home, _skill_dir(spec))
+    else:
+        prepare_home(home, provider, model, _skill_dir(spec), log=log, role=role)
     instructions, message = args["instructions"], args["message"]
     turn_timeout = spec.get("turn_timeout_s")
     session_id = f"{job_dir.name}-{worker}"
