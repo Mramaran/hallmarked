@@ -61,6 +61,7 @@ class BundleFacts:
     canary_kind: str | None = None
     canary: tuple[CanaryFact, ...] = ()
     workers: tuple[WorkerFacts, ...] = ()
+    signature: str = "pinned"  # pinned | self_attested | unsigned
 
 
 @dataclass
@@ -69,13 +70,19 @@ class Table:
     models: list[dict] = field(default_factory=list)  # one row per (model, rubric)
     canary: list[dict] = field(default_factory=list)  # one row per (model, worker id, kind)
     skipped: list[dict] = field(default_factory=list)
+    counted: list[dict] = field(default_factory=list)  # {"path", "signature"}
     scanned: int = 0
-    counted: int = 0
+    self_attested: "Table | None" = None  # bundles not checked against a pinned key, kept apart
 
     def to_dict(self) -> dict:
-        return {"bundles": {"scanned": self.scanned, "counted": self.counted, "skipped": self.skipped},
-                "leaderboard": leaderboard(self), "models": self.models, "workers": self.workers,
-                "canary": self.canary}
+        out = {"bundles": {"scanned": self.scanned, "counted": self.counted, "skipped": self.skipped},
+               "leaderboard": leaderboard(self), "models": self.models, "workers": self.workers,
+               "canary": self.canary}
+        if self.self_attested is not None:
+            sa = self.self_attested
+            out["self_attested"] = {"leaderboard": leaderboard(sa), "models": sa.models,
+                                    "workers": sa.workers, "canary": sa.canary}
+        return out
 
 
 # -- pure helpers ------------------------------------------------------------------------------
@@ -177,9 +184,9 @@ def _worker_facts(root: Path, job: dict) -> tuple[WorkerFacts, ...]:
         if m is None or m[1] not in reviewers:
             continue
         check = _read(root, path.relative_to(root).as_posix())
-        findings[m[1]][0] += len(check.get("findings") or [])
-        findings[m[1]][1] += _int(check.get("fabricated")) or 0
-        if int(m[2]) == 1:
+        if int(m[2]) == 1:  # reputation counts first attempts only
+            findings[m[1]][0] += len(check.get("findings") or [])
+            findings[m[1]][1] += _int(check.get("fabricated")) or 0
             first[m[1]][0] += 1
             first[m[1]][1] += int(check.get("mechanically_acceptable") is True)
     out = []
@@ -209,27 +216,35 @@ def _find_bundles(root: Path) -> list[Path]:
 def _scan_one(root: Path, path: Path, public_raw: bytes | None) -> BundleFacts:
     rel = path.relative_to(root).as_posix() or "."
     report = verify_bundle(path, public_raw, allow_unpinned=public_raw is None)
+    sig = report.signature
     if not report.ok:
         first = report.failures[0]
-        return BundleFacts(rel, False, "verify", first.stage, f"{first.record}: {' '.join(first.detail.split())}")
+        return BundleFacts(rel, False, "verify", first.stage, f"{first.record}: {' '.join(first.detail.split())}",
+                           signature=sig)
     try:
         job = _read(path, "job.json")
         models, _ = _roster_models(job)
-        base = dict(path=rel, job_id=job.get("id") if isinstance(job.get("id"), str) else None,
+        base = dict(path=rel, signature=sig, job_id=job.get("id") if isinstance(job.get("id"), str) else None,
                     rubric=_rubric_key(job))
+        if job.get("offline") is True:  # checked before canary: echo jobs never feed any row
+            return BundleFacts(counted=False, skip_reason="offline", canary_kind=None, **base)
         if is_canary_job(job):
             return BundleFacts(counted=False, skip_reason="canary", canary_kind=job["canary"],
                                canary=_canary_facts(path, job, models), **base)
-        if not counts_for_reputation(job):
+        if not counts_for_reputation(job):  # unreachable after the checks above; the shared rule stays authoritative
             return BundleFacts(counted=False, skip_reason="offline", **base)
         return BundleFacts(counted=True, workers=_worker_facts(path, job), **base)
     except Exception as e:  # a verified bundle that still cannot be read is listed, never counted
-        return BundleFacts(rel, False, "unreadable", "read", f"{type(e).__name__}: {e}")
+        return BundleFacts(rel, False, "unreadable", "read", f"{type(e).__name__}: {e}", signature=sig)
 
 
-def scan_bundles(root: Path, public_raw: bytes | None) -> list[BundleFacts]:
-    """Verify and read every bundle under `root` (or `root` itself). With no pinned key, bundles
-    are accepted on their own embedded signature (verify's self_attested mode)."""
+def scan_bundles(root: Path, public_raw: bytes | None, allow_self_attested: bool = False) -> list[BundleFacts]:
+    """Verify and read every bundle under `root` (or `root` itself). Fails closed: without a pinned
+    key it raises ValueError unless `allow_self_attested`, which accepts a bundle's own embedded
+    signature; such bundles carry signature "self_attested" (or "unsigned") and `reputation` keeps
+    them out of the main rows."""
+    if public_raw is None and not allow_self_attested:
+        raise ValueError("a pinned public key is required (or allow_self_attested)")
     root = Path(root)
     if not root.is_dir():
         raise NotADirectoryError(str(root))
@@ -285,8 +300,22 @@ def _canary_rows(facts: list[BundleFacts]) -> tuple[list[dict], dict[str, dict[s
 
 
 def reputation(facts: list[BundleFacts]) -> Table:
-    """Aggregate counted bundles into the worker and model rows; canary bundles only feed the
-    canary rows and the models' canary pass rates."""
+    """Aggregate pinned-signature bundles into the worker and model rows; bundles that were not
+    checked against a pinned key go to `Table.self_attested`, never the main rows. Canary bundles
+    only feed the canary rows and the models' canary pass rates."""
+    pinned = [b for b in facts if b.signature == "pinned"]
+    table = _aggregate(pinned)
+    table.scanned = len(facts)
+    table.counted = [{"path": b.path, "signature": b.signature} for b in facts if b.counted]
+    table.skipped = [{"path": b.path, "reason": b.skip_reason, "stage": b.stage, "detail": b.detail,
+                      "signature": b.signature} for b in facts if not b.counted]
+    rest = [b for b in facts if b.signature != "pinned"]
+    if rest:
+        table.self_attested = _aggregate(rest)
+    return table
+
+
+def _aggregate(facts: list[BundleFacts]) -> Table:
     by_worker: dict[tuple[str, str], dict] = {}
     by_model: dict[tuple[str, str], dict] = {}
     for b in facts:
@@ -301,11 +330,8 @@ def reputation(facts: list[BundleFacts]) -> Table:
         c = canary_by_model.get(model, {})
         models.append({"model": model, "rubric": rubric, **_row(acc),
                        "canary_pass_rate": {k: _rate(*c[k]) if k in c else None for k in CANARY_KINDS}})
-    skipped = [{"path": b.path, "reason": b.skip_reason, "stage": b.stage, "detail": b.detail}
-               for b in facts if not b.counted]
     return Table(workers=[{"model": m, "worker": w, **_row(acc)} for (m, w), acc in sorted(by_worker.items())],
-                 models=models, canary=canary, skipped=skipped, scanned=len(facts),
-                 counted=sum(b.counted for b in facts))
+                 models=models, canary=canary)
 
 
 def leaderboard(table: Table) -> list[dict]:
@@ -327,7 +353,11 @@ def select_workers(candidates: list[WorkerSpec], table: Table, n: int) -> list[W
     no history counts as zero; ties by roster order), the rest to the highest first-attempt pass
     rate (candidates without history after those with it; ties by roster order). With n at least
     the number of candidates, all are returned in roster order. Otherwise the result lists the
-    pass-rate picks first, then the exploration pick."""
+    pass-rate picks first, then the exploration pick.
+
+    Known limits (recorded departures): history is keyed by (model, worker id) over all rubrics, not
+    per rubric yet; and with n == 1 the single slot is the exploration slot, so the best-rated
+    candidate is never chosen alone."""
     if n < 1:
         raise ValueError("n must be at least 1")
     if n >= len(candidates):
@@ -356,8 +386,26 @@ def _fmt(value: Any, pct: bool = False) -> str:
 
 
 def format_report(table: Table) -> list[str]:
-    lines = [f"bundles: {table.scanned} scanned, {table.counted} counted, "
-             f"{len(table.skipped)} skipped", "", "leaderboard (first-attempt mechanical pass rate)"]
+    lines = [f"bundles: {table.scanned} scanned, {len(table.counted)} counted, "
+             f"{len(table.skipped)} skipped"]
+    lines += _format_rows(table, "")
+    if table.self_attested is not None:
+        lines += ["", "self-attested (signature not checked against a pinned key; kept out of the rows above)"]
+        lines += _format_rows(table.self_attested, "  ")
+    if table.counted or table.skipped:
+        lines += ["", "bundle signatures"]
+        lines += [f"  {c['path']}  counted  signature={c['signature']}" for c in table.counted]
+        lines += [f"  {s['path']}  skipped  signature={s['signature']}" for s in table.skipped]
+    if table.skipped:
+        lines += ["", "skipped bundles"]
+        for s in table.skipped:
+            why = s["reason"] if s["stage"] is None else f"{s['reason']} at stage {s['stage']}"
+            lines.append(f"  {s['path']}  {why}" + (f"  ({s['detail']})" if s["reason"] in ("verify", "unreadable") else ""))
+    return lines
+
+
+def _format_rows(table: Table, ind: str) -> list[str]:
+    lines = ["", ind + "leaderboard (first-attempt mechanical pass rate)"]
     board = leaderboard(table)
     if not board:
         lines.append("  no counted reviews")
@@ -381,9 +429,4 @@ def format_report(table: Table) -> list[str]:
     for r in table.canary:
         lines.append(f"  {r['kind']}: {r['model']} / {r['worker']}  {r['passed']}/{r['total']}"
                      f"  rate {_fmt(r['pass_rate'], True)}  bundles {r['bundles']}")
-    if table.skipped:
-        lines += ["", "skipped bundles"]
-        for s in table.skipped:
-            why = s["reason"] if s["stage"] is None else f"{s['reason']} at stage {s['stage']}"
-            lines.append(f"  {s['path']}  {why}" + (f"  ({s['detail']})" if s["reason"] in ("verify", "unreadable") else ""))
     return lines

@@ -484,25 +484,33 @@ def verify(
 @app.command()
 def report(
     bundles: Path = typer.Option(..., "--bundles", help="Folder holding bundles (searched recursively)."),
-    public_key: Optional[Path] = typer.Option(None, "--public-key", help="Pinned public key file. Without it "
-                                              "bundles are accepted on their own embedded signature."),
+    public_key: Optional[Path] = typer.Option(None, "--public-key", help="Pinned public key file (required "
+                                              "unless --allow-self-attested)."),
+    allow_self_attested: bool = typer.Option(False, "--allow-self-attested",
+                                             help="Without a pinned key, accept bundles on their own embedded "
+                                                  "signature; they are shown in a separate section."),
     as_json: bool = typer.Option(False, "--json", help="Print canonical JSON."),
 ) -> None:
     """Reputation from verified bundles: leaderboard and per-model reliability. Bundles that fail
     verify are listed as skipped; canary and offline (echo) bundles never count as real jobs."""
     public_raw = None
+    if public_key is None and not allow_self_attested:
+        raise _die("report needs --public-key FILE (or --allow-self-attested to accept bundles on their own signature)")
     if public_key is not None:
         try:
             public_raw = load_key(public_key)
         except (OSError, ValueError) as e:
             raise _die(f"cannot read public key: {e}")
     try:
-        table = reputation(scan_bundles(bundles, public_raw))
+        table = reputation(scan_bundles(bundles, public_raw, allow_self_attested))
     except OSError as e:
         raise _die(f"cannot scan bundles: {e}")
     if as_json:
         typer.echo(canonical_json(table.to_dict()).decode("utf-8"))
     else:
+        if public_raw is None:
+            typer.echo("WARNING: --allow-self-attested: no pinned key; each bundle is checked only against its own "
+                       "embedded key. Those bundles are listed apart from the main rows.")
         for line in format_report(table):
             typer.echo(line)
 

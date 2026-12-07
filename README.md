@@ -177,18 +177,18 @@ Without verdict files echo judges return no verdict (their votes show as `failed
 
 ## Reputation and report
 
-`hallmarked report --bundles DIR [--public-key FILE] [--json]` scans DIR recursively for bundles, runs `verify` on each and builds reputation from the ones that pass. With `--public-key` every bundle must be signed by that key; without it a bundle is accepted on its own embedded signature (`self_attested`), so pin the key when the numbers matter. Bundles that fail `verify` are listed as skipped with the first failing stage and are never read. The report is computed only from your own bundles; nothing here is a live result until you run live jobs.
+`hallmarked report --bundles DIR [--public-key FILE] [--json]` scans DIR recursively for bundles, runs `verify` on each and builds reputation from the ones that pass. `--public-key` is required (exit code 2 without it) and every bundle must be signed by that key. `--allow-self-attested` lets you run without a key: the report prints a warning, every bundle lists its `signature` (`pinned`, `self_attested` or `unsigned`), and bundles not checked against a pinned key are shown only in a separate `self-attested` section, never in the main rows. Bundles that fail `verify` are listed as skipped with the first failing stage and are never read. The report is computed only from your own bundles; nothing here is a live result until you run live jobs.
 
 What is counted, per model and rubric and per worker id (only reviewer attempt records and judge records from verified bundles):
 
 - first-attempt mechanical pass rate: the share of a worker's attempt-1 reviews that were mechanically acceptable (read from `checks/`);
-- fabricated-finding share: fabricated findings over all findings across all attempts;
+- fabricated-finding share: fabricated findings over all findings of the worker's attempt-1 reviews (reputation counts first attempts only);
 - judge agreement rate: per judge, the share of its first-round pairs where both judges agreed (equal, not `unsure`) with no second opinion;
 - tokens (sum) and latency (median `duration_ms` of agent run calls) from the `findings/` logs; missing data shows as `null` (`-` in text), never `0`.
 
-Canary and offline bundles never feed those numbers. A canary job (`hallmarked canary`) is listed as skipped with reason `canary` and contributes only to the separate canary section (worker canary: planted bugs found over planted; clean canary: share passed; judge canary: rejection rate), which also appears as `canary_pass_rate` on each model row. An `--allow-echo` job is listed as skipped with reason `offline` and contributes nothing. `--json` prints canonical JSON (sorted keys, rows sorted by model then worker id), so equal bundles give byte-equal output.
+Canary and offline bundles never feed those numbers. An offline (`--allow-echo`) job, canary or not, is listed as skipped with reason `offline` and contributes nothing. A live canary job (`hallmarked canary`) is listed as skipped with reason `canary` and contributes only to the separate canary section (worker canary: planted bugs found over planted; clean canary: share passed; judge canary: rejection rate), which also appears as `canary_pass_rate` on each model row. `--json` prints canonical JSON (sorted keys, rows sorted by model then worker id), so equal bundles give byte-equal output.
 
-Worker selection from a table is a library function, `hallmarked.reputation.select_workers(candidates, table, n)`: one slot always goes to the least-tested candidate (candidates with no history count as untested; ties by roster order), the others to the highest first-attempt pass rate. `n < 1` is a `ValueError`, and `n` at least the number of candidates returns all of them in roster order. The `review` command does not call it yet.
+Worker selection from a table is a library function, `hallmarked.reputation.select_workers(candidates, table, n)`: one slot always goes to the least-tested candidate (candidates with no history count as untested; ties by roster order), the others to the highest first-attempt pass rate. `n < 1` is a `ValueError`, and `n` at least the number of candidates returns all of them in roster order. History is keyed by model and worker id, not yet by rubric, and with `n = 1` the single slot is the exploration slot. The `review` command does not call it yet.
 
 ## Bundle layout
 

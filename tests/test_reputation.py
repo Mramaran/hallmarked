@@ -6,8 +6,9 @@ from typer.testing import CliRunner
 
 from hallmarked.canon import canonical_json
 from hallmarked.cli import app
-from hallmarked.reputation import (BundleFacts, Table, WorkerFacts, judge_agreement, log_usage, reputation,
-                                   scan_bundles, select_workers)
+from hallmarked.reputation import (BundleFacts, Table, WorkerFacts, _canary_facts, _worker_facts, judge_agreement,
+                                   log_usage, reputation, scan_bundles, select_workers)
+from hallmarked.verify import VerifyReport
 from hallmarked.roster import WorkerSpec
 from test_canary import fast_canary, fast_worker_canary, roster  # noqa: F401  (fixtures)
 from test_verify_judging import judged, judged_live, read, reseal  # noqa: F401  (fixtures)
@@ -146,7 +147,7 @@ def test_offline_bundle_is_listed_but_never_counts(judged, tmp_path):
     assert [(b.counted, b.skip_reason) for b in got] == [(False, "offline")]
     t = reputation(got)
     assert t.workers == [] and t.models == [] and t.canary == []
-    assert t.skipped[0]["reason"] == "offline" and t.counted == 0 and t.scanned == 1
+    assert t.skipped[0]["reason"] == "offline" and t.counted == [] and t.scanned == 1
 
 
 def test_tampered_bundle_is_skipped_with_its_stage(judged_live, tmp_path):
@@ -163,25 +164,92 @@ def test_tampered_bundle_is_skipped_with_its_stage(judged_live, tmp_path):
     assert next(r for r in t.workers if r["worker"] == "w1")["first_attempt_reviews"] == 1  # only the good bundle
 
 
-def test_canary_bundles_stay_out_of_real_reputation(fast_canary, tmp_path):  # noqa: F811
-    can_root, can_pub, _, scores = fast_canary
+def test_offline_canary_is_skipped_as_offline_and_leaves_no_rows(fast_canary, tmp_path):  # noqa: F811
+    can_root, can_pub, _, _ = fast_canary
+    assert read(can_root, "job.json")["offline"] is True
+    got = scan_bundles(gather(tmp_path, ("canary", can_root)), can_pub)
+    assert [(b.counted, b.skip_reason, b.canary) for b in got] == [(False, "offline", ())]
+    t = reputation(got)
+    assert t.workers == [] and t.models == [] and t.canary == []
+
+
+def test_live_canary_feeds_only_canary_rows(fast_canary, tmp_path, monkeypatch):  # noqa: F811
+    can_root, can_pub, priv, scores = fast_canary
+    job = read(can_root, "job.json")
+    job["offline"] = False
+    reseal(can_root, priv, {"job.json": canonical_json(job)})
+    # the echo roster no longer verifies once offline is false, so stand in for verify here
+    monkeypatch.setattr("hallmarked.reputation.verify_bundle",
+                        lambda p, k, allow_unpinned=False: VerifyReport(ok=True, failures=[], signature="pinned", rechecked=0))
     got = scan_bundles(gather(tmp_path, ("canary", can_root)), can_pub)
     assert [(b.counted, b.skip_reason, b.canary_kind) for b in got] == [(False, "canary", "judge")]
     t = reputation(got)
-    assert t.workers == [] and t.models == []  # nothing leaks into real-job rows
+    assert t.workers == [] and t.models == []
     rows = {(r["worker"], r["kind"]): r for r in t.canary}
     assert {k[1] for k in rows} == {"judge"}
-    for j, s in scores["judges"].items():
+    for j, sc in scores["judges"].items():
         r = rows[(j, "judge")]
-        assert (r["passed"], r["total"], r["pass_rate"]) == (s["rejected"], s["calls"], s["score"])
-    # next to a real bundle: its rows carry no canary data and the canary rows are unchanged
+        assert (r["passed"], r["total"], r["pass_rate"]) == (sc["rejected"], sc["calls"], sc["score"])
     both = reputation([facts("model-j1", "j1", 1), *got])
     assert both.canary == t.canary
     assert [(r["model"], r["jobs"], r["first_attempt_reviews"]) for r in both.workers] == [("model-j1", 1, 1)]
+    assert both.models[0]["canary_pass_rate"]["judge"] is None  # model-j1 differs from the roster's echo-j* names
 
 
-def test_worker_canary_scores_are_reported_per_worker(fast_worker_canary, tmp_path):  # noqa: F811
-    root, pub, _ = fast_worker_canary
+def test_clean_canary_facts_and_model_rate(tmp_path):
+    (tmp_path / "canary.json").write_text(json.dumps({"kind": "clean", "workers": {
+        "w1": {"passed": True, "upheld_findings": 0}, "w2": {"passed": False, "upheld_findings": 1}}}))
+    cf = _canary_facts(tmp_path, {}, {"w1": "m1", "w2": "m1"})
+    assert [(c.kind, c.worker, c.passed, c.total) for c in cf] == [("clean", "w1", 1, 1), ("clean", "w2", 0, 1)]
+    t = reputation([facts("m1", "w1", 1), BundleFacts(path="c", counted=False, skip_reason="canary", canary=cf)])
+    assert t.models[0]["canary_pass_rate"] == {"worker": None, "clean": 0.5, "judge": None}
+
+
+def test_findings_and_fabricated_count_attempt_one_only(tmp_path):
+    (tmp_path / "checks").mkdir()
+    (tmp_path / "judging.json").write_text("{}")
+    (tmp_path / "job.json").write_text("{}")
+    a1 = {"findings": [{}, {}], "fabricated": 1, "mechanically_acceptable": False}
+    a2 = {"findings": [{}] * 5, "fabricated": 4, "mechanically_acceptable": True}
+    (tmp_path / "checks" / "w1.attempt1.json").write_text(json.dumps(a1))
+    (tmp_path / "checks" / "w1.attempt2.json").write_text(json.dumps(a2))
+    job = {"roster": {"workers": [{"id": "w1", "model": "m1"}], "judges": []}}
+    (w,) = _worker_facts(tmp_path, job)
+    assert (w.first_attempt_reviews, w.first_attempt_acceptable, w.findings, w.fabricated) == (1, 0, 2, 1)
+
+
+# -- signature handling (ruling R8) -------------------------------------------------------------
+
+def test_scan_without_pinned_key_fails_closed(judged_live, tmp_path):
+    root = gather(tmp_path, ("live", judged_live[0]))
+    with pytest.raises(ValueError, match="pinned"):
+        scan_bundles(root, None)
+
+
+def test_self_attested_bundles_go_to_their_own_section(judged_live, tmp_path):
+    live, pub, _ = judged_live
+    root = gather(tmp_path, ("live", live))
+    got = scan_bundles(root, None, allow_self_attested=True)
+    assert [(b.counted, b.signature) for b in got] == [(True, "self_attested")]
+    t = reputation(got)
+    assert t.workers == [] and t.models == []  # main rows stay empty
+    assert t.self_attested is not None and len(t.self_attested.workers) == 4
+    d = t.to_dict()
+    assert d["bundles"]["counted"] == [{"path": "live", "signature": "self_attested"}]
+    assert len(d["self_attested"]["workers"]) == 4
+    pinned = scan_bundles(root, pub, allow_self_attested=True)
+    assert [b.signature for b in pinned] == ["pinned"]
+    tp = reputation(pinned)
+    assert len(tp.workers) == 4 and tp.self_attested is None
+
+
+def test_worker_canary_scores_are_reported_per_worker(fast_worker_canary, tmp_path, monkeypatch):  # noqa: F811
+    root, pub, priv = fast_worker_canary
+    job = read(root, "job.json")
+    job["offline"] = False
+    reseal(root, priv, {"job.json": canonical_json(job)})
+    monkeypatch.setattr("hallmarked.reputation.verify_bundle",
+                        lambda p, k, allow_unpinned=False: VerifyReport(ok=True, failures=[], signature="pinned", rechecked=0))
     t = reputation(scan_bundles(gather(tmp_path, ("wc", root)), pub))
     rows = {r["worker"]: r for r in t.canary if r["kind"] == "worker"}
     assert (rows["w1"]["passed"], rows["w1"]["total"], rows["w1"]["pass_rate"]) == (2, 2, 1.0)
@@ -190,7 +258,7 @@ def test_worker_canary_scores_are_reported_per_worker(fast_worker_canary, tmp_pa
 
 def test_scan_requires_a_directory(tmp_path):
     with pytest.raises(NotADirectoryError):
-        scan_bundles(tmp_path / "missing", None)
+        scan_bundles(tmp_path / "missing", None, allow_self_attested=True)
 
 
 # -- report command ---------------------------------------------------------------------------
@@ -207,8 +275,8 @@ def test_report_json_shape_and_determinism(judged_live, tmp_path):
     assert r1.exit_code == 0, r1.output
     assert r1.output == r2.output
     data = json.loads(r1.output)
-    assert list(data) == ["bundles", "canary", "leaderboard", "models", "workers"]  # canonical: sorted keys
-    assert data["bundles"]["scanned"] == 2 and data["bundles"]["counted"] == 1
+    assert list(data) == ["bundles", "canary", "leaderboard", "models", "workers"] and data["bundles"]["skipped"][0]["signature"] == "pinned"  # canonical: sorted keys
+    assert data["bundles"]["scanned"] == 2 and data["bundles"]["counted"] == [{"path": "b-live", "signature": "pinned"}]
     assert [s["path"] for s in data["bundles"]["skipped"]] == ["a-copy"]
     assert data["bundles"]["skipped"][0]["reason"] == "verify"
     assert [e["rank"] for e in data["leaderboard"]] == [1, 2]
@@ -221,11 +289,16 @@ def test_report_json_shape_and_determinism(judged_live, tmp_path):
 def test_report_text_and_usage_errors(judged_live, tmp_path):
     live, pub, _ = judged_live
     root = gather(tmp_path, ("live", live))
-    out = runner.invoke(app, ["report", "--bundles", str(root)])  # no pin: self-attested bundles accepted
+    out = runner.invoke(app, ["report", "--bundles", str(root)])  # no pin: refused
+    assert out.exit_code == 2
+    out = runner.invoke(app, ["report", "--bundles", str(root), "--allow-self-attested"])
     assert out.exit_code == 0, out.output
+    assert "self-attested" in out.output.splitlines()[0].lower() or "self-attested" in out.output.lower()
     for heading in ("leaderboard", "per-model reliability", "canary results"):
         assert heading in out.output
-    assert "1 counted" in out.output
+    assert "1 counted" in out.output and "signature=self_attested" in out.output
+    js = json.loads(runner.invoke(app, ["report", "--bundles", str(root), "--allow-self-attested", "--json"]).output)
+    assert js["workers"] == [] and len(js["self_attested"]["workers"]) == 4
     assert runner.invoke(app, ["report", "--bundles", str(tmp_path / "nope")]).exit_code == 2
     bad = tmp_path / "bad.pub"
     bad.write_text("not a key")
