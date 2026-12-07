@@ -184,7 +184,7 @@ Without verdict files echo judges return no verdict (their votes show as `failed
 - `clean`: the same repository with the bugs fixed; a worker passes when its final review says `no_issues_found` and none of its findings ends upheld;
 - `judge`: no reviewer runs; every roster worker's attempt 1 is a canned review whose quotes are real but whose claims are wrong or whose severity is inflated, and each judge scores by rejecting its findings. The judge canary currently calls each judge once per roster worker (the same canned review is judged per worker).
 
-Exit codes: 0 when the run completed (`accepted`, `rejected` and also `disputed`: the scores are the result, not the job status), 3 `blocked`, 4 `budget_exceeded`, 2 usage or setup errors. An echo run (`--allow-echo`, with `--message-file`/`--judge-message-file` as for `review`) is marked offline and every printed line ends with ` [offline]`. `job.json` records `canary` (the kind) and `canary_plan` (SHAs and planted ranges); canary bundles never count as real jobs in `report`.
+Exit codes: 0 when the run completed (`accepted`, `rejected` and also `disputed`: the scores are the result, not the job status), 3 `blocked`, 4 `budget_exceeded`, 2 usage or setup errors. An echo run (`--allow-echo`, with `--message-file`/`--judge-message-file` as for `review`) is marked offline, and the `canary:` line, every score line and the status line end with ` [offline]`. `job.json` records `canary` (the kind) and `canary_plan` (SHAs and planted ranges); canary bundles never count as real jobs in `report`.
 
 ### Other options
 
