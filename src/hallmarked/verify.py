@@ -26,7 +26,7 @@ from hallmarked.judging import (HUMAN_DECISIONS, SUPPORTED_JUDGING_VERSIONS, VER
                                 JudgeCall, JudgedFinding, ReviewRecord, apply_human_decision,
                                 call_info, call_votes, plan_first_round, plan_second_round, settle)
 from hallmarked.ledger import check_chain, read_ledger
-from hallmarked.merge import assemble_final, job_status
+from hallmarked.merge import JUDGED_JOB_STATUSES, assemble_final, job_status
 from hallmarked.models import ReviewCheck, parse_review
 from hallmarked.reply import extract_json_text, extract_review_text
 from hallmarked.roster import Roster, check_roster
@@ -35,7 +35,7 @@ from hallmarked.signing import verify_signature
 from hallmarked.snapshot import GitSnapshot, is_safe_path, normalized_bytes
 
 _REVIEW_RE = re.compile(r"reviews/([A-Za-z0-9_-]+)\.attempt([0-9]+)\.json")
-_CHECK_RE = re.compile(r"checks/([A-Za-z0-9_-]+)\.attempt([0-9]+)\.json")
+CHECK_RE = re.compile(r"checks/([A-Za-z0-9_-]+)\.attempt([0-9]+)\.json")
 _UNLEDGERED = frozenset({"ledger.jsonl", "manifest.json"})
 
 
@@ -275,7 +275,7 @@ def _stage_recheck(ctx: _Ctx) -> int:
         if (m := _REVIEW_RE.fullmatch(rel)) is not None:
             key = f"checks/{m[1]}.attempt{m[2]}.json"
             pairs[key] = (rel, pairs.get(key, (None, None))[1])
-        elif _CHECK_RE.fullmatch(rel) is not None:
+        elif CHECK_RE.fullmatch(rel) is not None:
             pairs[rel] = (pairs.get(rel, (None, None))[0], rel)
     if not pairs:
         return 0
@@ -319,8 +319,9 @@ def _stage_recheck(ctx: _Ctx) -> int:
 
 _REVIEW_REPLY_RE = re.compile(r"replies/([A-Za-z0-9_-]+)\.attempt([0-9]+)\.json")
 _DECISION_RE = re.compile(r"decisions/([A-Za-z0-9_-]+)\.attempt([0-9]+)\.f([0-9]+)\.json")
-_JUDGED_STATUSES = ("accepted", "rejected", "disputed")
 _UNJUDGED_STATUSES = ("blocked", "budget_exceeded")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_MISSING = object()
 _JUDGING_RECORDS = ("judging.json", "final_review.json", "final_review.md")
 _REPLY_KEYS = frozenset({"raw", "extracted", "error"})
 _CALL_KEYS = ("name", "judge", "writer", "attempt", "indexes", "second_opinion", "parse_error")
@@ -477,6 +478,9 @@ class _Judging:
             self.fail("job.json", "offline and reduced must be booleans")
             return
         v = check_roster(roster, allow_echo=offline)
+        if self.job.get("roster_warnings") != v.warnings:
+            self.fail("job.json", f"roster_warnings recorded {_short(self.job.get('roster_warnings'))}, "
+                                  f"re-derived {_short(v.warnings)}")
         if not v.ok:
             self.fail("job.json", f"roster fails the roster rules: {'; '.join(v.reasons)}")
         if v.offline != offline:
@@ -484,10 +488,12 @@ class _Judging:
         if v.reduced != reduced:
             self.fail("job.json", f"reduced is {reduced} but the roster's verdict is {v.reduced}")
 
-    def check_coverage(self, roster: Roster, attempts: dict[str, list[ReviewRecord]]) -> None:
+    def check_coverage(self, roster: Roster, attempts: dict[str, list[ReviewRecord]],
+                       budget_stopped: bool = False) -> None:
         """Every roster worker has attempt 1, attempts are contiguous, none follows a mechanically
         acceptable attempt, and none exceeds budgets.max_attempts. A missing retry is allowed (a
-        failed launch ends a worker without one)."""
+        failed launch ends a worker without one); after a budget stop a worker may have no
+        attempt at all (it was never launched)."""
         budgets = self.job.get("budgets")
         limit = budgets.get("max_attempts") if isinstance(budgets, dict) else None
         if not isinstance(limit, int) or isinstance(limit, bool):
@@ -496,7 +502,8 @@ class _Judging:
         for w in roster.workers:
             recs = attempts.get(w.id, [])
             if not recs:
-                self.fail(f"reviews/{w.id}.attempt1.json", "roster worker has no sealed review")
+                if not budget_stopped:
+                    self.fail(f"reviews/{w.id}.attempt1.json", "roster worker has no sealed review")
                 continue
             for k, rec in enumerate(recs):
                 rel = f"reviews/{w.id}.attempt{rec.attempt}.json"
@@ -546,7 +553,17 @@ class _Judging:
             if {k: v for k, v in s.items() if k != "error"} != d:
                 self.fail("result.json", f"reviews: {label} recorded {_short(s)}, re-derived {_short(d)}")
 
-    # -- main -------------------------------------------------------------------
+    def check_judge_skill(self, status: object) -> None:
+        """judge_skill_sha256 records which judge skill (rubric judge/SKILL.md) ran. verify cannot
+        re-hash that file offline, so it checks only the form: 64 lowercase hex characters, or
+        null in a job blocked before judging could start (e.g. the skill was missing)."""
+        value = self.job.get("judge_skill_sha256", _MISSING)
+        if value is None and status == "blocked":
+            return
+        if not isinstance(value, str) or _SHA256_RE.fullmatch(value) is None:
+            self.fail("job.json", f"judge_skill_sha256 {_short(None if value is _MISSING else value)} "
+                                  "is not a sha256 hex digest")
+
     # -- canary markers ---------------------------------------------------------
     def check_markers(self) -> None:
         """job.json's canary and canned_reviews markers must be well-formed and consistent."""
@@ -589,7 +606,7 @@ class _Judging:
             status = _read_json(self.ctx.root, self.ctx.walk, "result.json").get("status")
         except Exception:
             return  # reported by the other checks
-        if status not in _JUDGED_STATUSES:
+        if status not in JUDGED_JOB_STATUSES:
             if present:
                 self.fail("canary.json", f"present although the job ended {status}")
             return
@@ -624,16 +641,20 @@ class _Judging:
         stopped_by = budget.get("stopped_by") if isinstance(budget, dict) else None
         decisions = sorted(f for f in self.files if f.startswith("decisions/"))
         self.check_result_records(roster, attempts, result)
+        self.check_judge_skill(status)
         if status in _UNJUDGED_STATUSES:
             if status == "budget_exceeded" and not (isinstance(stopped_by, str) and stopped_by):
                 self.fail("result.json", "status budget_exceeded without budget.stopped_by")
+            if status == "budget_exceeded":  # the roster passed its rules and the attempts ran in order
+                self.check_roster_verdict(roster)
+                self.check_coverage(roster, attempts, budget_stopped=True)
             for rel in [*(r for r in _JUDGING_RECORDS if r in self.files), *decisions]:
                 self.fail(rel, f"present although the job ended {status} before judging finished")
             for key in ("outcomes", "accepted_reviews"):
                 if key in result:
                     self.fail("result.json", f"{key} present although the job ended {status}")
             return
-        if status not in _JUDGED_STATUSES:
+        if status not in JUDGED_JOB_STATUSES:
             raise _Abort("result.json", f"unknown job status {status!r}")
         if stopped_by is not None:
             self.fail("result.json", f"status {status} but budget.stopped_by is {stopped_by!r}")

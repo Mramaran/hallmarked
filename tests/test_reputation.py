@@ -173,10 +173,17 @@ def test_offline_canary_is_skipped_as_offline_and_leaves_no_rows(fast_canary, tm
     assert t.workers == [] and t.models == [] and t.canary == []
 
 
+def _live_providers(job: dict) -> None:
+    """Stand-in for a live roster: an echo member would keep the bundle out of every row."""
+    for m in [*job["roster"]["workers"], *job["roster"]["judges"]]:
+        m["provider"] = "live-stand-in"
+
+
 def test_live_canary_feeds_only_canary_rows(fast_canary, tmp_path, monkeypatch):  # noqa: F811
     can_root, can_pub, priv, scores = fast_canary
     job = read(can_root, "job.json")
     job["offline"] = False
+    _live_providers(job)
     reseal(can_root, priv, {"job.json": canonical_json(job)})
     # the echo roster no longer verifies once offline is false, so stand in for verify here
     monkeypatch.setattr("hallmarked.reputation.verify_bundle",
@@ -247,6 +254,7 @@ def test_worker_canary_scores_are_reported_per_worker(fast_worker_canary, tmp_pa
     root, pub, priv = fast_worker_canary
     job = read(root, "job.json")
     job["offline"] = False
+    _live_providers(job)
     reseal(root, priv, {"job.json": canonical_json(job)})
     monkeypatch.setattr("hallmarked.reputation.verify_bundle",
                         lambda p, k, allow_unpinned=False: VerifyReport(ok=True, failures=[], signature="pinned", rechecked=0))

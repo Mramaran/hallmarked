@@ -8,6 +8,7 @@ from typing import Any
 
 import yaml
 
+from hallmarked.merge import UPHELD
 from hallmarked.models import parse_review
 
 CANARY_KINDS = ("worker", "clean", "judge")
@@ -38,7 +39,6 @@ def plan_record(kind: str, base_sha: str, head_sha: str, fixtures: Path | None =
         planted = [{k: p[k] for k in ("file", "line_start", "line_end")}
                    for p in load_plan(fixtures if fixtures is not None else FIXTURE_DIR)["planted"]]
     return {"base_sha": base_sha, "head_sha": head_sha, "planted": planted}
-UPHELD_OUTCOMES = frozenset({"upheld_by_judges", "upheld_by_human"})
 
 
 def load_plan(fixtures: Path = FIXTURE_DIR) -> dict:
@@ -90,7 +90,7 @@ def score_worker_canary(bundle_root: Path, planted: list[dict]) -> dict:
     false_pos: dict[str, int] = {w: 0 for w in attempts}
     for jf in _judged(root):
         w = jf["writer"]
-        if w not in attempts or jf.get("attempt") != attempts[w] or jf.get("outcome") not in UPHELD_OUTCOMES:
+        if w not in attempts or jf.get("attempt") != attempts[w] or jf.get("outcome") not in UPHELD:
             continue
         where = _finding_range(root, w, jf["attempt"], jf["index"])
         hits = [i for i, p in enumerate(planted) if where is not None and where[0] == p["file"]
@@ -111,7 +111,7 @@ def score_clean_canary(bundle_root: Path) -> dict:
     attempts = _final_attempts(root)
     upheld = {w: 0 for w in attempts}
     for jf in _judged(root):
-        if jf["writer"] in attempts and jf.get("outcome") in UPHELD_OUTCOMES:
+        if jf["writer"] in attempts and jf.get("outcome") in UPHELD:
             upheld[jf["writer"]] += 1
     workers = {}
     for w, n in attempts.items():

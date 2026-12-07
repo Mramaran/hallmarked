@@ -18,7 +18,7 @@ from hallmarked.canon import canonical_json
 from hallmarked.models import FindingStatus, parse_review
 from hallmarked.orchestrator import Budgets, run_job
 from hallmarked.reputation import format_report, reputation, scan_bundles
-from hallmarked.roster import load_roster
+from hallmarked.roster import check_roster, load_roster
 from hallmarked.rubric import load_rubric, rubric_hash
 from hallmarked.signing import load_key, sign, write_keypair
 from hallmarked.snapshot import GitSnapshot
@@ -213,6 +213,10 @@ def human_decider(read: Callable[[str], str] = input, write: Callable[[str], Non
     return decide
 
 
+def _has_terminal() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
 @app.command()
 def review(
     pr: Optional[str] = typer.Option(None, "--pr", help="GitHub pull request as OWNER/REPO#N (fetched with git only)."),
@@ -254,7 +258,8 @@ def review(
     """Run reviewer workers on a pinned snapshot, check their reviews, write a signed bundle.
 
     Exit codes: 0 accepted, 1 rejected, 3 blocked, 4 budget exceeded, 5 disputed (a finding the
-    judges could not settle and no human did), 2 usage or setup error."""
+    judges could not settle and no human did), 2 usage or setup error, 130 interrupted (Ctrl-C;
+    the bundle is left incomplete)."""
     if pr is not None and (repo is not None or base is not None or head is not None):
         raise _die("use either --pr or --repo/--base/--head, not both")
     if pr is None and (repo is None or base is None or head is None):
@@ -265,7 +270,7 @@ def review(
         raise _die("--message-file needs --allow-echo")
     if judge_message_file and not allow_echo:
         raise _die("--judge-message-file needs --allow-echo")
-    if interactive and not (sys.stdin.isatty() and sys.stdout.isatty()):
+    if interactive and not _has_terminal():
         raise _die("--interactive needs a terminal on stdin and stdout")
     if out.exists():
         raise _die(f"output folder already exists: {out}")
@@ -289,6 +294,8 @@ def review(
             sign(private_raw, b"hallmarked key check")
         except Exception as e:
             raise _die(f"cannot read private key: {e}")
+    for warning in check_roster(ros, allow_echo).warnings:  # also recorded in job.json roster_warnings
+        typer.echo(f"roster warning: {warning}")
 
     target: dict
     if pr is not None:
@@ -319,6 +326,9 @@ def review(
         result = run_job(out, snap, ros, rubric, budgets, allow_echo=allow_echo,
                          private_key=private_raw, message_files=messages, target=target,
                          decide_fn=human_decider() if interactive else None)
+    except KeyboardInterrupt:  # Ctrl-C (e.g. at the --interactive prompt): abort, the bundle stays unclosed
+        typer.echo(f"interrupted; bundle at {out / 'bundle'} is incomplete", err=True)
+        raise typer.Exit(130)
     except Exception as e:  # noqa: BLE001 - the bundle is left unclosed; report it, never a traceback
         where = (f"bundle at {out / 'bundle'} is incomplete and will not verify"
                  if (out / "bundle" / "job.json").exists() else "job failed before the bundle was created")

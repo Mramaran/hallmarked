@@ -77,6 +77,7 @@ class RosterVerdict(BaseModel):
     reduced: bool = False
     offline: bool = False
     reasons: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 def load_roster(path: Path) -> Roster:
@@ -93,6 +94,10 @@ def check_roster(roster: Roster, allow_echo: bool) -> RosterVerdict:
     counts once. `reduced` means more worker slots than distinct models. `echo` needs allow_echo,
     marks the job offline and waives the two-provider rule, but echo workers are never mixed with
     live providers (that would let a live worker ride on the waiver), with or without the flag.
+
+    With judges listed, every worker needs an eligible judge pair (judging.assign_judges) or the
+    roster fails; a worker whose pair leaves no eligible second opinion only gets a warning (its
+    split findings go to the human gate).
     """
     reasons: list[str] = []
     workers = roster.workers
@@ -122,9 +127,19 @@ def check_roster(roster: Roster, allow_echo: bool) -> RosterVerdict:
                            "(the same model through two providers counts once)")
         elif not offline and len({j.provider for j in judges}) < 2:
             reasons.append("need judges on at least two different providers")
+    warnings: list[str] = []
+    if len(judges) >= 2:
+        from hallmarked.judging import assign_judges, pick_second_opinion  # judging imports this module
+        pool = [*judges, *workers]
+        for w in workers:
+            pair = assign_judges(w.model, list(judges), allow_same_provider=offline)
+            if pair is None:
+                reasons.append(f"no eligible judge pair for worker {w.id}")
+            elif pick_second_opinion(w.model, pair, pool) is None:
+                warnings.append(f"no eligible second opinion for worker {w.id}; splits go to the human gate")
     reduced = len(models) < len(workers)
     return RosterVerdict(ok=not reasons, reduced=reduced,
-                         offline=offline, reasons=reasons)
+                         offline=offline, reasons=reasons, warnings=warnings)
 
 
 def _failed(reason: str, checks: list[dict] | None = None, summary: Any = None) -> dict:

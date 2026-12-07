@@ -173,3 +173,306 @@ def test_ids_with_leading_underscore_or_dash_work_end_to_end(tmp_path, snap, mon
     assert rep.ok, rep.failures
     for wid in ("_a", "-a"):
         assert out_name({"worker": wid, "attempt": 1}) == f"{wid}.attempt1"
+
+
+# -- I4: per-worker judge eligibility (ruling R9) --------------------------------------------------
+
+from hallmarked.roster import check_roster  # noqa: E402
+
+
+def live(i, provider, model):
+    return WorkerSpec(id=i, provider=provider, model=model)
+
+
+def test_worker_without_eligible_judge_pair_blocks_the_roster():
+    ros = Roster(workers=[live("w1", "prov-a", "m-a"), live("w2", "prov-b", "m-b")],
+                 judges=[live("j1", "prov-a", "m-a"), live("j2", "prov-b", "m-c")])
+    v = check_roster(ros, allow_echo=False)
+    assert not v.ok and "no eligible judge pair for worker w1" in v.reasons
+
+
+def test_missing_second_opinion_is_a_warning_not_a_block():
+    ros = Roster(workers=[live("w1", "prov-a", "m-a"), live("w2", "prov-b", "m-b")],
+                 judges=[live("j1", "prov-a", "m-b"), live("j2", "prov-b", "m-c"), live("j3", "prov-a", "m-a")])
+    v = check_roster(ros, allow_echo=False)
+    assert v.ok, v.reasons
+    assert v.warnings == ["no eligible second opinion for worker w1; splits go to the human gate",
+                          "no eligible second opinion for worker w2; splits go to the human gate"]
+
+
+def test_eligible_roster_has_no_warnings():
+    ros = Roster(workers=[live("w1", "prov-a", "m-a"), live("w2", "prov-b", "m-b")],
+                 judges=[live("j1", "prov-a", "m-c"), live("j2", "prov-b", "m-d")])
+    v = check_roster(ros, allow_echo=False)
+    assert v.ok and v.warnings == []
+
+
+def test_offline_roster_eligibility_uses_same_provider_waiver():
+    ros = Roster(workers=[spec("w1", model="echo-a"), spec("w2", model="echo-a")],
+                 judges=[spec("j1"), spec("j2")])
+    v = check_roster(ros, allow_echo=True)
+    assert v.ok and v.offline
+    assert v.warnings == [f"no eligible second opinion for worker {w}; splits go to the human gate"
+                          for w in ("w1", "w2")]
+
+
+def _stub_processes(monkeypatch, calls_per_run=1):
+    from test_verify_judging import _fake_spawn
+    _fake_setup(monkeypatch)
+
+    def spawn(self, w, attempt, name, s):
+        run = _fake_spawn(self, w, attempt, name, s)
+        out = self.job_dir / "out" / f"{name}.json"
+        data = json.loads(out.read_text())
+        data["stats"]["llm_calls"] = calls_per_run
+        out.write_text(json.dumps(data))
+        return run
+
+    monkeypatch.setattr("hallmarked.orchestrator._Job._spawn", spawn)
+
+
+def test_roster_warnings_recorded_in_job_json_and_checked_by_verify(tmp_path, snap, monkeypatch):
+    from test_verify_judging import read, reseal
+    from hallmarked.canon import canonical_json
+    from hallmarked.orchestrator import run_job
+    from hallmarked.verify import verify_bundle
+    _stub_processes(monkeypatch)
+    priv, pub = generate_keypair()
+    ros = Roster(workers=[spec("w1", model="echo-a"), spec("w2", model="echo-a")],
+                 judges=[spec("j1"), spec("j2")])
+    res = run_job(tmp_path / "job", snap, ros, RUBRIC_DIR, Budgets(), allow_echo=True, private_key=priv)
+    job = read(res.bundle_root, "job.json")
+    assert job["roster_warnings"] == [f"no eligible second opinion for worker {w}; splits go to the human gate"
+                                      for w in ("w1", "w2")]
+    assert verify_bundle(res.bundle_root, pub).ok
+    job["roster_warnings"] = []
+    reseal(res.bundle_root, priv, {"job.json": canonical_json(job)})
+    rep = verify_bundle(res.bundle_root, pub)
+    assert not rep.ok and any("roster_warnings" in f.detail for f in rep.failures), rep.failures
+
+
+# -- I5: judge call reserve (ruling R10) -----------------------------------------------------------
+
+from hallmarked import orchestrator as orch  # noqa: E402
+from hallmarked.orchestrator import max_steps_for  # noqa: E402
+from test_verify_judging import judged  # noqa: E402,F401 - fixture
+
+
+def judge_call_reserve(b, n):
+    return orch.judge_call_reserve(b, n)
+
+
+def test_default_reserve_is_three_calls_per_worker():
+    assert judge_call_reserve(Budgets(), 2) == 6
+    assert judge_call_reserve(Budgets(judge_call_reserve=10), 2) == 10
+
+
+def test_max_steps_respects_the_reserve():
+    b = Budgets(max_model_calls=60, max_attempts=2)
+    assert max_steps_for(b, 2) == (60 - 6) // 4
+    assert max_steps_for(Budgets(max_model_calls=60, judge_call_reserve=20), 2) == (60 - 20) // 4
+
+
+def test_defaults_reviewers_cannot_consume_the_reserve():
+    b = Budgets()
+    assert max_steps_for(b, 2) * 2 * b.max_attempts <= b.max_model_calls - judge_call_reserve(b, 2)
+
+
+def test_retry_not_launched_when_it_would_cut_into_the_reserve(tmp_path, snap, monkeypatch):
+    from hallmarked.orchestrator import run_job
+    _stub_processes(monkeypatch, calls_per_run=10)
+    priv, _ = generate_keypair()
+    bad = tmp_path / "bad.txt"
+    bad.write_text("not a review", encoding="utf-8")
+    ros = Roster(workers=[spec("w1")], judges=[spec("j1"), spec("j2")])
+    # reserve 3, reviewer share 17, max_steps 8: after 10 calls a retry could reach 18 > 17
+    res = run_job(tmp_path / "job", snap, ros, RUBRIC_DIR, Budgets(max_model_calls=20), allow_echo=True,
+                  private_key=priv, message_files={"w1": [bad, bad]})
+    assert [(r.worker, r.attempt) for r in res.reviews] == [("w1", 1)]
+    assert res.status == "rejected"
+
+
+def test_retry_launched_when_reserve_is_safe(tmp_path, snap, monkeypatch):
+    from hallmarked.orchestrator import run_job
+    _stub_processes(monkeypatch, calls_per_run=1)
+    priv, _ = generate_keypair()
+    bad = tmp_path / "bad.txt"
+    bad.write_text("not a review", encoding="utf-8")
+    ros = Roster(workers=[spec("w1")], judges=[spec("j1"), spec("j2")])
+    res = run_job(tmp_path / "job", snap, ros, RUBRIC_DIR, Budgets(max_model_calls=20), allow_echo=True,
+                  private_key=priv, message_files={"w1": [bad, bad]})
+    assert [(r.worker, r.attempt) for r in res.reviews] == [("w1", 1), ("w1", 2)]
+
+
+# -- I6: judge_skill_sha256 in job.json --------------------------------------------------------------
+
+def test_job_json_records_judge_skill_sha256_and_verify_requires_hex(tmp_path, snap, monkeypatch):
+    from test_verify_judging import read, reseal
+    from hallmarked.canon import canonical_json
+    from hallmarked.orchestrator import run_job
+    from hallmarked.verify import verify_bundle
+    _stub_processes(monkeypatch)
+    priv, pub = generate_keypair()
+    ros = Roster(workers=[spec("w1"), spec("w2")], judges=[spec("j1"), spec("j2")])
+    res = run_job(tmp_path / "job", snap, ros, RUBRIC_DIR, Budgets(), allow_echo=True, private_key=priv)
+    job = read(res.bundle_root, "job.json")
+    assert job["judge_skill_sha256"] == hashlib.sha256((RUBRIC_DIR / "judge" / "SKILL.md").read_bytes()).hexdigest()
+    assert verify_bundle(res.bundle_root, pub).ok
+    for bad in ("x" * 64, None, 5, "A" * 64):
+        job["judge_skill_sha256"] = bad
+        reseal(res.bundle_root, priv, {"job.json": canonical_json(job)})
+        rep = verify_bundle(res.bundle_root, pub)
+        assert not rep.ok and any("judge_skill_sha256" in f.detail for f in rep.failures), (bad, rep.failures)
+    del job["judge_skill_sha256"]
+    reseal(res.bundle_root, priv, {"job.json": canonical_json(job)})
+    assert not verify_bundle(res.bundle_root, pub).ok
+
+
+# -- I2: reputation/verify boundary ----------------------------------------------------------------
+
+from hallmarked.jobkind import counts_for_reputation  # noqa: E402
+
+
+def test_counts_for_reputation_excludes_echo_rosters_and_blocked_jobs():
+    live_roster = {"workers": [{"id": "w1", "provider": "a", "model": "m"}],
+                   "judges": [{"id": "j1", "provider": "b", "model": "n"}]}
+    echo_judge = {"workers": [{"id": "w1", "provider": "a", "model": "m"}],
+                  "judges": [{"id": "j1", "provider": "echo", "model": "n"}]}
+    echo_worker = {"workers": [{"id": "w1", "provider": "Echo", "model": "m"}], "judges": []}
+    assert counts_for_reputation({"offline": False, "roster": live_roster}, "accepted")
+    assert not counts_for_reputation({"offline": False, "roster": echo_judge}, "accepted")
+    assert not counts_for_reputation({"offline": False, "roster": echo_worker}, "rejected")
+    assert not counts_for_reputation({"offline": False, "roster": live_roster}, "blocked")
+
+
+def test_blocked_echo_bundle_is_not_counted(tmp_path, snap):
+    from hallmarked.orchestrator import run_job
+    from hallmarked.reputation import scan_bundles
+    priv, pub = generate_keypair()
+    ros = Roster(workers=[spec("w1"), spec("w2")], judges=[spec("j1"), spec("j2")])
+    res = run_job(tmp_path / "bundles" / "job", snap, ros, RUBRIC_DIR, Budgets(), allow_echo=False,
+                  private_key=priv)
+    assert res.status == "blocked"
+    (facts,) = scan_bundles(tmp_path / "bundles", pub)
+    assert facts.skip_reason is None or not facts.counted
+    assert not facts.counted
+
+
+def _to_budget_stop(root, priv):
+    from test_verify_judging import read
+    from hallmarked.canon import canonical_json
+    result = read(root, "result.json")
+    for key in ("outcomes", "accepted_reviews"):
+        del result[key]
+    result["status"], result["reasons"] = "budget_exceeded", ["budget max_model_calls exhausted"]
+    result["budget"]["stopped_by"] = "max_model_calls"
+    changes = {"result.json": canonical_json(result)}
+    for rel in ("judging.json", "final_review.json", "final_review.md"):
+        changes[rel] = None
+    for p in (root / "decisions").glob("*.json") if (root / "decisions").is_dir() else []:
+        changes[p.relative_to(root).as_posix()] = None
+    return result, changes
+
+
+def test_budget_exceeded_bundle_with_flipped_offline_fails_verify(judged):
+    from test_verify_judging import read, reseal
+    from hallmarked.canon import canonical_json
+    from hallmarked.verify import verify_bundle
+    root, pub, priv = judged
+    _, changes = _to_budget_stop(root, priv)
+    job = read(root, "job.json")
+    job["offline"] = False
+    changes["job.json"] = canonical_json(job)
+    reseal(root, priv, changes)
+    rep = verify_bundle(root, pub)
+    assert not rep.ok and any(f.record == "job.json" and "roster" in f.detail for f in rep.failures), rep.failures
+
+
+def test_budget_exceeded_bundle_attempt_rules(judged):
+    from test_verify_judging import read, reseal
+    from hallmarked.canon import canonical_json
+    from hallmarked.verify import verify_bundle
+    root, pub, priv = judged
+    result, changes = _to_budget_stop(root, priv)
+    # attempt 1 of w2 may be missing after a budget stop
+    drop = [p for p in read(root, "manifest.json")["files"]
+            if p.startswith(("reviews/w2.", "checks/w2.", "replies/w2.")) or ".w2." in p]
+    for p in drop:
+        changes[p] = None
+    result["reviews"] = [r for r in result["reviews"] if r["worker"] != "w2"]
+    changes["result.json"] = canonical_json(result)
+    reseal(root, priv, changes)
+    rep = verify_bundle(root, pub)
+    assert rep.ok, rep.failures
+
+
+def test_budget_exceeded_bundle_with_attempt_gap_fails(judged):
+    from test_verify_judging import reseal
+    from hallmarked.canon import canonical_json
+    from hallmarked.verify import verify_bundle
+    root, pub, priv = judged
+    result, changes = _to_budget_stop(root, priv)
+    for rel in ("reviews", "checks", "replies"):
+        changes[f"{rel}/w2.attempt3.json"] = (root / f"{rel}/w2.attempt1.json").read_bytes()
+        changes[f"{rel}/w2.attempt1.json"] = None
+    for r in result["reviews"]:
+        if r["worker"] == "w2":
+            r["attempt"] = 3
+    changes["result.json"] = canonical_json(result)
+    reseal(root, priv, changes)
+    rep = verify_bundle(root, pub)
+    assert not rep.ok and any("contiguous" in f.detail for f in rep.failures), rep.failures
+
+
+# -- CLI: Ctrl-C at the human gate -------------------------------------------------------------------
+
+def test_ctrl_c_at_interactive_prompt_exits_130(tmp_path, make_repo, monkeypatch):
+    from typer.testing import CliRunner
+    import hallmarked.cli as cli
+    from conftest import review_with
+    _stub_processes(monkeypatch)
+    repo, base, head = make_repo(BASE, HEAD)
+    roster = tmp_path / "roster.yaml"
+    roster.write_text("workers:\n  - {id: w1, provider: echo, model: echo-a}\n"
+                      "  - {id: w2, provider: echo, model: echo-b}\n"
+                      "judges:\n  - {id: j1, provider: echo, model: echo-j1}\n"
+                      "  - {id: j2, provider: echo, model: echo-j2}\n", encoding="utf-8")
+    good = tmp_path / "good.txt"
+    good.write_text(review_with(), encoding="utf-8")
+
+    def interrupted(*a, **k):
+        def decide(info):
+            raise KeyboardInterrupt
+        return decide
+
+    monkeypatch.setattr(cli, "human_decider", interrupted)
+    monkeypatch.setattr(cli, "_has_terminal", lambda: True)
+    out = tmp_path / "job"
+    res = CliRunner().invoke(cli.app, ["review", "--repo", str(repo), "--base", base, "--head", head,
+                                       "--roster", str(roster), "--rubric", str(RUBRIC_DIR), "--out", str(out),
+                                       "--allow-echo", "--interactive", "--message-file", f"w1={good}",
+                                       "--message-file", f"w2={good}"])
+    assert res.exit_code == 130, res.output
+    assert f"interrupted; bundle at {out / 'bundle'} is incomplete" in res.output
+    assert "Traceback" not in res.output
+
+
+def test_review_prints_roster_warnings(tmp_path, make_repo, monkeypatch):
+    from typer.testing import CliRunner
+    import hallmarked.cli as cli
+    repo, base, head = make_repo(BASE, HEAD)
+    roster = tmp_path / "roster.yaml"
+    roster.write_text("workers:\n  - {id: w1, provider: echo, model: echo-a}\n"
+                      "  - {id: w2, provider: echo, model: echo-a}\n"
+                      "judges:\n  - {id: j1, provider: echo, model: echo-j1}\n"
+                      "  - {id: j2, provider: echo, model: echo-j2}\n", encoding="utf-8")
+
+    def stop(*a, **k):
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(cli, "run_job", stop)
+    res = CliRunner().invoke(cli.app, ["review", "--repo", str(repo), "--base", base, "--head", head,
+                                       "--roster", str(roster), "--rubric", str(RUBRIC_DIR),
+                                       "--out", str(tmp_path / "job"), "--allow-echo"])
+    assert ("roster warning: no eligible second opinion for worker w1; splits go to the human gate"
+            in res.output), res.output

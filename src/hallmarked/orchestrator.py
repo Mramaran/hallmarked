@@ -14,6 +14,7 @@ is written to <job_dir>/bundle, which must not exist yet.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import signal
@@ -56,6 +57,15 @@ class Budgets:
     max_attempts: int = 2
     worker_timeout_s: float = 900
     preflight_timeout_s: float = 600
+    judge_call_reserve: int | None = None  # None: 3 per reviewer (see judge_call_reserve)
+
+
+def judge_call_reserve(budgets: "Budgets", workers: int) -> int:
+    """Model calls kept back from max_model_calls for the judging phase: budgets.judge_call_reserve,
+    or by default 3 per reviewer (two judge calls and one second opinion per review, one chunk each)."""
+    if budgets.judge_call_reserve is not None:
+        return max(0, budgets.judge_call_reserve)
+    return 3 * max(1, workers)
 
 
 def turn_timeout_for(worker_timeout_s: float) -> float:
@@ -64,8 +74,10 @@ def turn_timeout_for(worker_timeout_s: float) -> float:
 
 
 def max_steps_for(budgets: "Budgets", workers: int) -> int:
-    """runtime.agent_loop_max_steps per worker home, so one turn cannot use the whole call budget."""
-    return max(4, budgets.max_model_calls // (max(1, workers) * max(1, budgets.max_attempts)))
+    """runtime.agent_loop_max_steps per worker home: the calls left after the judge call reserve,
+    split over every reviewer attempt, so reviewer turns cannot use the judges' share (at least 4)."""
+    share = budgets.max_model_calls - judge_call_reserve(budgets, workers)
+    return max(4, share // (max(1, workers) * max(1, budgets.max_attempts)))
 
 
 @dataclass(frozen=True)
@@ -357,6 +369,15 @@ class _Job:
                 return name
         return None
 
+    def _retry_cuts_reserve(self, running: int) -> bool:
+        """True when one more reviewer attempt (max_steps calls), on top of the calls used and the
+        attempts still running, could reach into the judge call reserve (ruling R10). Only
+        retries are held back: attempt 1 of every worker is sized by max_steps_for."""
+        n = len(self.roster.workers)
+        steps = max_steps_for(self.budgets, n)
+        share = self.budgets.max_model_calls - judge_call_reserve(self.budgets, n)
+        return self.model_calls + steps * (running + 1) > share
+
     def _run_attempts(self, writer: BundleWriter) -> str | None:
         pending: list[tuple[WorkerSpec, int, str | None]] = [(w, 1, None) for w in self.roster.workers]
         running: list[_Run] = []
@@ -387,6 +408,12 @@ class _Job:
                     busy[run.worker.provider] = busy.get(run.worker.provider, 0) + 1
                 for item in list(pending):
                     provider = item[0].provider
+                    if item[1] > 1 and self._retry_cuts_reserve(len(running)):
+                        pending.remove(item)  # the worker keeps its last attempt; judging still runs
+                        with self.log.call("attempts", "retry skipped", item[0].provider, item[0].model) as rec:
+                            rec["message"] = (f"{item[0].id} attempt {item[1]} not launched: it could use "
+                                              "model calls kept for judging")
+                        continue
                     if busy.get(provider, 0) < self.roster.concurrency_for(provider):
                         pending.remove(item)
                         try:
@@ -573,7 +600,10 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
         reasons.append(f"judge id {ORCHESTRATOR_LOG!r} is reserved")
     if not roster.judges:
         reasons.append("roster has no judges")
-    if not (job.judge_skill_dir / "SKILL.md").is_file():
+    judge_skill_sha = None  # null only in a job blocked for a missing judge skill
+    try:
+        judge_skill_sha = hashlib.sha256((job.judge_skill_dir / "SKILL.md").read_bytes()).hexdigest()
+    except OSError:
         reasons.append(f"rubric has no judge skill ({JUDGE_SKILL_SUBDIR}/SKILL.md)")
     core = {
         "id": job_dir.name,
@@ -588,6 +618,8 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
         "openminion_version": openminion_version(),
         "offline": verdict.offline,
         "reduced": verdict.reduced,
+        "roster_warnings": list(verdict.warnings),
+        "judge_skill_sha256": judge_skill_sha,
         "canned_reviews": canned_reviews is not None,
         **({"canary_plan": canary_plan} if canary_plan is not None else {}),
     }

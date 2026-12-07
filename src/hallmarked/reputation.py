@@ -10,18 +10,16 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import statistics
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from hallmarked.canary_score import CANARY_KINDS
-from hallmarked.jobkind import counts_for_reputation, is_canary_job
+from hallmarked.jobkind import counts_for_reputation, has_echo_member, is_canary_job
 from hallmarked.roster import WorkerSpec, normalise_model
-from hallmarked.verify import verify_bundle
+from hallmarked.verify import CHECK_RE, verify_bundle
 
-_CHECK_RE = re.compile(r"checks/([A-Za-z0-9_-]+)\.attempt([0-9]+)\.json")
 _BUNDLE_MARKERS = ("manifest.json", "ledger.jsonl", "job.json")
 
 
@@ -53,7 +51,7 @@ class CanaryFact:
 class BundleFacts:
     path: str  # relative to the scanned root, posix style
     counted: bool
-    skip_reason: str | None = None  # "verify" | "canary" | "offline" | "unreadable"
+    skip_reason: str | None = None  # "verify" | "canary" | "offline" | "blocked" | "unreadable"
     stage: str | None = None  # first failing verify stage
     detail: str | None = None
     job_id: str | None = None
@@ -180,7 +178,7 @@ def _worker_facts(root: Path, job: dict) -> tuple[WorkerFacts, ...]:
     first = {w: [0, 0] for w in reviewers}  # reviews, acceptable
     findings = {w: [0, 0] for w in reviewers}  # all findings, fabricated
     for path in sorted(root.glob("checks/*.json")):
-        m = _CHECK_RE.fullmatch(path.relative_to(root).as_posix())
+        m = CHECK_RE.fullmatch(path.relative_to(root).as_posix())
         if m is None or m[1] not in reviewers:
             continue
         check = _read(root, path.relative_to(root).as_posix())
@@ -226,13 +224,14 @@ def _scan_one(root: Path, path: Path, public_raw: bytes | None) -> BundleFacts:
         models, _ = _roster_models(job)
         base = dict(path=rel, signature=sig, job_id=job.get("id") if isinstance(job.get("id"), str) else None,
                     rubric=_rubric_key(job))
-        if job.get("offline") is True:  # checked before canary: echo jobs never feed any row
+        if job.get("offline") is True or has_echo_member(job):  # before canary: echo jobs never feed any row
             return BundleFacts(counted=False, skip_reason="offline", canary_kind=None, **base)
         if is_canary_job(job):
             return BundleFacts(counted=False, skip_reason="canary", canary_kind=job["canary"],
                                canary=_canary_facts(path, job, models), **base)
-        if not counts_for_reputation(job):  # unreachable after the checks above; the shared rule stays authoritative
-            return BundleFacts(counted=False, skip_reason="offline", **base)
+        status = _read(path, "result.json").get("status")
+        if not counts_for_reputation(job, status):  # the shared rule stays authoritative
+            return BundleFacts(counted=False, skip_reason="blocked" if status == "blocked" else "offline", **base)
         return BundleFacts(counted=True, workers=_worker_facts(path, job), **base)
     except Exception as e:  # a verified bundle that still cannot be read is listed, never counted
         return BundleFacts(rel, False, "unreadable", "read", f"{type(e).__name__}: {e}", signature=sig)
