@@ -3,8 +3,8 @@
 Hallmarked pins OpenMinion 0.1.25 (see `pyproject.toml`; SDK facts and bug candidates are in
 [`spikes/RESULTS.md`](../spikes/RESULTS.md)). Each OpenMinion block has one role in Hallmarked and one
 probe (`uv run hallmarked probe --roster R --out OUT`, `--only BLOCK` for one block) that checks it
-against a real provider. Status of every row below: implemented and exercised offline on the `echo`
-provider only; **not yet run live**. The probe and job records name the route actually taken, so a
+against a real provider. Status of every row below: implemented, and exercised offline where the probe
+can run on the `echo` provider (the README's per-block table says which cannot); **not yet run live**. The probe and job records name the route actually taken, so a
 fallback shows up as a fallback and never as `worked`.
 
 | Block | How Hallmarked uses it | Role or fallback | Probe (`block.name`) | Code |

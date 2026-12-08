@@ -73,6 +73,21 @@ YAML
 
 Commit: `rosters/live.yaml`, `keys/hallmarked.pub`.
 
+## 0.5 Commit an offline probe bundle first (before any live spend)
+
+The README's offline column currently rests on one uncommitted local run. Once the project's pinned key
+exists (step 0; use the key you will pin for the submission, never a throwaway), make that run
+verifiable. The roster needs `--allow-echo`, so this makes no model call:
+
+```bash
+uv run hallmarked probe --roster rosters/example.yaml --allow-echo --out jobs/probe-offline --key keys/hallmarked.key
+mkdir -p evidence
+cp -r jobs/probe-offline/bundle evidence/probe-offline
+uv run hallmarked verify evidence/probe-offline --public-key keys/hallmarked.pub
+```
+
+Commit `evidence/probe-offline`, then cite that path in the README's per-block table.
+
 ## 1. Probe each block
 
 Start with one cheap block to see that keys and models work, then run all of them:
@@ -172,9 +187,9 @@ uv run hallmarked report --bundles evidence --public-key keys/hallmarked.pub
 ```
 
 Add `--json` for canonical JSON (redirect with `>` if you want a file). Bundles that fail `verify` are
-listed as skipped and never read. Observed offline: a probe bundle in the same folder is listed under
-`skipped bundles` as `unreadable at stage read (KeyError: 'roster')`; the report still prints, but see
-the concern recorded in the task report. Commit the report file only if you saved one.
+listed as skipped and never read. Probe and post bundles in the same folder are
+listed under `skipped bundles` as `probe bundle, not a review job` and `post record, not a review job`;
+they feed no row. Commit the report file only if you saved one.
 
 ## 6. Notes
 

@@ -7,7 +7,7 @@ from typer.testing import CliRunner
 from hallmarked.canon import canonical_json
 from hallmarked.cli import app
 from hallmarked.reputation import (BundleFacts, Table, WorkerFacts, _canary_facts, _worker_facts, judge_agreement,
-                                   log_usage, reputation, scan_bundles, select_workers)
+                                   log_usage, reputation, scan_bundles, select_workers, format_report)
 from hallmarked.verify import VerifyReport
 from hallmarked.roster import WorkerSpec
 from test_canary import fast_canary, fast_worker_canary, roster  # noqa: F401  (fixtures)
@@ -311,3 +311,28 @@ def test_report_text_and_usage_errors(judged_live, tmp_path):
     bad = tmp_path / "bad.pub"
     bad.write_text("not a key")
     assert runner.invoke(app, ["report", "--bundles", str(root), "--public-key", str(bad)]).exit_code == 2
+
+
+def test_probe_and_post_bundles_are_skipped_with_an_honest_reason(judged_live, tmp_path, monkeypatch):
+    from hallmarked.bundle import BundleWriter
+    from hallmarked.checks import CHECKS_VERSION
+
+    _, pub, priv = judged_live
+    root = tmp_path / "scan"
+    root.mkdir()
+    w = BundleWriter(root / "probe", {"id": "pr", "kind": "probe", "checks_version": CHECKS_VERSION, "offline": False,
+                                      "probes": []})
+    w.add_json("probes/execution.run_turn.p.json", {"block": "execution"}, kind="probe_result")
+    w.close(priv)
+    w = BundleWriter(root / "post", {"id": "po", "kind": "post", "checks_version": CHECKS_VERSION})
+    w.add_json("post.json", {"repo": "o/r"}, kind="post")
+    w.close(priv)
+    ok = lambda p, k=None, allow_unpinned=False: VerifyReport(ok=True, failures=[], signature="pinned", rechecked=0)  # noqa: E731
+    monkeypatch.setattr("hallmarked.reputation.verify_bundle", ok)  # a post record's own verify stage is covered in test_post
+    got = scan_bundles(root, pub)
+    assert [(b.path, b.counted, b.skip_reason) for b in got] == [
+        ("post", False, "post record, not a review job"), ("probe", False, "probe bundle, not a review job")]
+    t = reputation(got)
+    assert t.counted == [] and t.workers == [] and t.canary == [] and t.scanned == 2
+    text = "\n".join(format_report(t))
+    assert "probe bundle, not a review job" in text and "KeyError" not in text and "unreadable" not in text

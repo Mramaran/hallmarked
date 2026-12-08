@@ -51,7 +51,7 @@ class CanaryFact:
 class BundleFacts:
     path: str  # relative to the scanned root, posix style
     counted: bool
-    skip_reason: str | None = None  # "verify" | "canary" | "offline" | "blocked" | "unreadable"
+    skip_reason: str | None = None  # "verify" | "canary" | "offline" | "blocked" | "unreadable" | a non-review kind (probe, post)
     stage: str | None = None  # first failing verify stage
     detail: str | None = None
     job_id: str | None = None
@@ -212,6 +212,9 @@ def _find_bundles(root: Path) -> list[Path]:
     return sorted(found, key=lambda p: p.relative_to(root).as_posix())
 
 
+_NON_REVIEW_KINDS = {"probe": "probe bundle, not a review job", "post": "post record, not a review job"}
+
+
 def _scan_one(root: Path, path: Path, public_raw: bytes | None) -> BundleFacts:
     rel = path.relative_to(root).as_posix() or "."
     report = verify_bundle(path, public_raw, allow_unpinned=public_raw is None)
@@ -222,6 +225,8 @@ def _scan_one(root: Path, path: Path, public_raw: bytes | None) -> BundleFacts:
                            signature=sig)
     try:
         job = _read(path, "job.json")
+        if isinstance(job, dict) and job.get("kind") in _NON_REVIEW_KINDS:  # no roster, no review of its own
+            return BundleFacts(rel, False, _NON_REVIEW_KINDS[job["kind"]], None, None, signature=sig)
         models, _ = _roster_models(job)
         base = dict(path=rel, signature=sig, job_id=job.get("id") if isinstance(job.get("id"), str) else None,
                     rubric=_rubric_key(job))
