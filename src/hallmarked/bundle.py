@@ -89,6 +89,17 @@ class BundleWriter:
             gz.write(normalized_bytes(idents))
         self._write("snapshot/identifiers.txt.gz", buf.getvalue(), "snapshot_file")
 
+    def add_snapshot_json(self, name: str, obj: Any) -> None:
+        """An extra snapshot record snapshot/<name> (issue triage: triage.json), after add_snapshot;
+        `name` is a plain .json file name other than meta.json."""
+        self._live()
+        if not self._snapshot_added:
+            raise ValueError("add_snapshot must come first")
+        if (not isinstance(name, str) or not name.endswith(".json") or name == "meta.json"
+                or not is_safe_path(name) or "/" in name):
+            raise ValueError(f"invalid snapshot record name: {name!r}")
+        self._write(f"snapshot/{name}", canonical_json(obj), "snapshot_file")
+
     def seal_review(self, worker: str, attempt: int, raw_text: str) -> str:
         self._live()
         self._worker(worker, attempt)

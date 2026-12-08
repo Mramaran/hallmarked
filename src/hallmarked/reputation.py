@@ -183,7 +183,8 @@ def _worker_facts(root: Path, job: dict) -> tuple[WorkerFacts, ...]:
             continue
         check = _read(root, path.relative_to(root).as_posix())
         if int(m[2]) == 1:  # reputation counts first attempts only
-            findings[m[1]][0] += len(check.get("findings") or [])
+            # a triage check's fabricated count also covers its labels and duplicates (none in code review)
+            findings[m[1]][0] += sum(len(check.get(k) or []) for k in ("findings", "labels", "duplicates"))
             findings[m[1]][1] += _int(check.get("fabricated")) or 0
             first[m[1]][0] += 1
             first[m[1]][1] += int(check.get("mechanically_acceptable") is True)

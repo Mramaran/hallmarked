@@ -1,9 +1,11 @@
 """Offline verification of an evidence bundle, and deep comparison against the git repository.
 
-Stages run in a fixed order (manifest, ledger, signature, recheck, judging, roles); every stage runs
-even after an earlier failure. The judging stage runs only for bundles whose job.json records a
+Stages run in a fixed order (manifest, ledger, signature, recheck, judging, roles, triage); every stage
+runs even after an earlier failure. The judging stage runs only for bundles whose job.json records a
 judging_version (plan 1 and plan 2 bundles have none); the roles stage only for bundles whose
-job.json records `memory` (plan 4). No bundle content can make verify_bundle raise: anything that goes
+job.json records `memory` (plan 4); the triage stage reports only for bundles whose job.json records
+a `kind` or whose rubric records a `kind` (issue triage, plan 4). For `kind` "triage" the recheck and
+judging stages re-derive with the triage schema, checks and final record (hallmarked.triage). No bundle content can make verify_bundle raise: anything that goes
 wrong inside a stage becomes a VerifyFailure carrying the exception type and message.
 """
 from __future__ import annotations
@@ -22,7 +24,7 @@ from pydantic import BaseModel
 from hallmarked.bundle import BundleSnapshot
 from hallmarked.canon import canonical_json, sha256_file, sha256_hex
 from hallmarked.canary_score import CANARY_KINDS, KNOWN_PLANS, score_canary
-from hallmarked.checks import SUPPORTED_CHECKS_VERSIONS, check_review
+from hallmarked.checks import SUPPORTED_CHECKS_VERSIONS, check_for_kind
 from hallmarked.judging import (HUMAN_DECISIONS, SUPPORTED_JUDGING_VERSIONS, VERDICT_KEY,
                                 JudgeCall, JudgedFinding, ReviewRecord, apply_human_decision,
                                 call_info, call_votes, plan_first_round, plan_second_round, settle)
@@ -34,6 +36,8 @@ from hallmarked.roster import Roster, check_roster
 from hallmarked.rubric import Rubric
 from hallmarked.signing import verify_signature
 from hallmarked.snapshot import GitSnapshot, is_safe_path, normalized_bytes
+from hallmarked.triage import (SNAPSHOT_FILE, TRIAGE_KEY, TRIAGE_KIND, load_triage_data, parse_triage,
+                               triage_final)
 
 _REVIEW_RE = re.compile(r"reviews/([A-Za-z0-9_-]+)\.attempt([0-9]+)\.json")
 CHECK_RE = re.compile(r"checks/([A-Za-z0-9_-]+)\.attempt([0-9]+)\.json")
@@ -91,6 +95,13 @@ def _walk(root: Path) -> _Walk:
             else:
                 w.files.add(rel)
     return w
+
+
+def _read_bytes(ctx: "_Ctx", rel: str) -> bytes:
+    """A bundle file's bytes; only regular, non-symlinked files found by the walk are read."""
+    if rel not in ctx.walk.files:
+        raise FileNotFoundError(f"{rel} is missing from the bundle")
+    return (ctx.root / rel).read_bytes()
 
 
 def _read_json(root: Path, walk: _Walk, rel: str) -> object:
@@ -271,6 +282,15 @@ def _stage_recheck(ctx: _Ctx) -> int:
         ctx.fail("recheck", "job.json", f"job rubric invalid: {_exc(e)}")
         return 0
 
+    kind = TRIAGE_KIND if job.get("kind") == TRIAGE_KIND else None
+    triage_data = None
+    triage_err = None
+    if kind == TRIAGE_KIND:
+        try:
+            triage_data = load_triage_data(_read_bytes(ctx, f"snapshot/{SNAPSHOT_FILE}"))
+        except Exception as e:
+            triage_err = f"not re-run: triage snapshot unreadable: {_exc(e)}"
+
     pairs: dict[str, tuple[str | None, str | None]] = {}  # checks path -> (review path, checks path)
     for rel in ctx.walk.files:
         if (m := _REVIEW_RE.fullmatch(rel)) is not None:
@@ -304,9 +324,12 @@ def _stage_recheck(ctx: _Ctx) -> int:
         if snapshot is None:
             ctx.fail("recheck", check_path, snap_err or "bundle snapshot unavailable")
             continue
+        if triage_err is not None:
+            ctx.fail("recheck", check_path, triage_err)
+            continue
         try:
             raw = (ctx.root / review_path).read_bytes().decode("utf-8")
-            recomputed = canonical_json(check_review(raw, snapshot, rubric).model_dump(mode="json"))
+            recomputed = canonical_json(check_for_kind(kind, raw, snapshot, rubric, triage_data).model_dump(mode="json"))
         except Exception as e:
             ctx.fail("recheck", check_path, f"re-run failed: {_exc(e)}")
             continue
@@ -379,6 +402,10 @@ class _Judging:
     def __init__(self, ctx: _Ctx, job: dict, version: str):
         self.ctx, self.job, self.version = ctx, job, version
         self.files = ctx.walk.files
+        self.triage = job.get("kind") == TRIAGE_KIND  # triage schema, extraction key and final record
+
+    def parse(self, text: str):
+        return parse_triage(text)[0] if self.triage else parse_review(text)[0]
 
     def fail(self, record: str, detail: str) -> None:
         self.ctx.fail("judging", record, detail)
@@ -404,7 +431,7 @@ class _Judging:
         covered: set[str] = set()
         for rel in sorted(f for f in self.files if f.startswith("replies/")):
             if (m := _REVIEW_REPLY_RE.fullmatch(rel)) is not None:
-                sealed, key = f"reviews/{m[1]}.attempt{m[2]}.json", "no_issues_found"
+                sealed, key = f"reviews/{m[1]}.attempt{m[2]}.json", TRIAGE_KEY if self.triage else "no_issues_found"
             elif rel.endswith(".json") and "/" not in rel[len("replies/"):]:
                 sealed, key = f"verdicts/{rel[len('replies/'):-len('.json')]}.json", VERDICT_KEY
             else:
@@ -462,7 +489,7 @@ class _Judging:
                     raise
                 except Exception as e:
                     raise _Abort(check_path, f"check invalid: {_exc(e)}") from None
-                review = parse_review(text)[0] if check.schema_valid else None
+                review = self.parse(text) if check.schema_valid else None
                 if check.schema_valid and review is None:
                     raise _Abort(review_path, "check says schema-valid but the review does not parse")
                 if review is not None and any(not 0 <= fc.index < len(review.findings) for fc in check.findings):
@@ -801,7 +828,8 @@ class _Judging:
         meta = self.read("snapshot/meta.json")
         if not isinstance(meta, dict):
             raise _Abort("snapshot/meta.json", "snapshot/meta.json is not a JSON object")
-        data, text, accepted = assemble_final(reviews, judged, {
+        assemble = triage_final if self.triage else assemble_final
+        data, text, accepted = assemble(reviews, judged, {
             "id": job.get("id"), "base_sha": meta.get("base_sha"), "head_sha": meta.get("head_sha"),
             "rubric": rubric.name})
         if (self.ctx.root / "final_review.json").read_bytes() != canonical_json(data):
@@ -889,6 +917,60 @@ def _stage_roles(ctx: _Ctx) -> None:
             ctx.fail("roles", rel, f"sha256 {actual} does not match job.json lessons_sha256 {entry['lessons_sha256']}")
 
 
+# -- stage: triage (job.json kind "triage", or any job or rubric kind) -------------
+
+_TARGET_KEYS = ("repo", "issue", "head_sha")
+
+
+def _stage_triage(ctx: _Ctx) -> None:
+    """job.json's kind and its rubric's kind must agree (both absent for code review). For a triage
+    job, snapshot/triage.json must be valid TriageData that matches the rest of the snapshot (head
+    and base both its head_sha, no changed ranges, empty diff, tree.txt its tree) and job.json's
+    target (repo, issue, head_sha). Code-review bundles (no kind anywhere) are not touched."""
+    try:
+        job = _read_json(ctx.root, ctx.walk, "job.json")
+    except Exception:
+        return  # the recheck stage already reported it
+    if not isinstance(job, dict):
+        return
+    rubric = job.get("rubric")
+    rubric_kind = rubric.get("kind") if isinstance(rubric, dict) else None
+    kind = job.get("kind")
+    if "kind" in job and kind != TRIAGE_KIND:
+        ctx.fail("triage", "job.json", f"unknown job kind {_short(kind)}")
+        return
+    if rubric_kind != kind:
+        ctx.fail("triage", "job.json", f"rubric kind {_short(rubric_kind)} does not match job kind {_short(kind)}")
+    if kind != TRIAGE_KIND:
+        return
+    rel = f"snapshot/{SNAPSHOT_FILE}"
+    try:
+        data = load_triage_data(_read_bytes(ctx, rel))
+    except Exception as e:
+        ctx.fail("triage", rel, f"triage snapshot unreadable: {_short(_exc(e))}")
+        return
+    try:
+        meta = _read_json(ctx.root, ctx.walk, "snapshot/meta.json")
+        if not isinstance(meta, dict) or (meta.get("base_sha"), meta.get("head_sha"), meta.get("changed")) != (
+                data.head_sha, data.head_sha, {}):
+            ctx.fail("triage", "snapshot/meta.json", "base_sha and head_sha must both be triage.json's head_sha "
+                                                     "and changed must be empty")
+    except Exception as e:
+        ctx.fail("triage", "snapshot/meta.json", f"unreadable: {_exc(e)}")
+    for path, expected in (("snapshot/pr.diff", b""), ("snapshot/tree.txt", normalized_bytes(data.tree))):
+        try:
+            if _read_bytes(ctx, path) != expected:
+                ctx.fail("triage", path, f"{path} does not match triage.json (a triage has an empty diff "
+                                         "and tree.txt lists triage.json's tree)")
+        except Exception as e:
+            ctx.fail("triage", path, f"unreadable: {_exc(e)}")
+    target = job.get("target")
+    expected_target = (data.repo, data.issue.number, data.head_sha)
+    if not isinstance(target, dict) or tuple(target.get(k) for k in _TARGET_KEYS) != expected_target:
+        ctx.fail("triage", "job.json", f"target {_short(target)} does not name triage.json's repo, issue "
+                                       f"and head_sha {_short(list(expected_target))}")
+
+
 # -- public API --------------------------------------------------------------
 
 def verify_bundle(root: Path, public_raw: bytes | None = None,
@@ -901,9 +983,9 @@ def verify_bundle(root: Path, public_raw: bytes | None = None,
     rechecked = 0
     stage_records = {"manifest": "manifest.json", "ledger": "ledger.jsonl",
                      "signature": "manifest.json", "recheck": "job.json", "judging": "judging.json",
-                     "probes": "job.json", "roles": "job.json"}
+                     "probes": "job.json", "roles": "job.json", "triage": "job.json"}
     stages = ("manifest", "ledger", "signature", "probes") if _is_probe_bundle(ctx) else (
-        "manifest", "ledger", "signature", "recheck", "judging", "roles")
+        "manifest", "ledger", "signature", "recheck", "judging", "roles", "triage")
     for stage in stages:
         try:
             if stage == "manifest":
@@ -918,6 +1000,8 @@ def verify_bundle(root: Path, public_raw: bytes | None = None,
                 rechecked = _stage_recheck(ctx)
             elif stage == "roles":
                 _stage_roles(ctx)
+            elif stage == "triage":
+                _stage_triage(ctx)
             else:
                 _stage_judging(ctx)
         except Exception as e:

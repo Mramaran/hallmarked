@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from hallmarked.bundle import BundleWriter
-from hallmarked.checks import CHECKS_VERSION, check_review
+from hallmarked.checks import CHECKS_VERSION, check_for_kind
 from hallmarked.findings import FindingsLog, openminion_version, scrub
 from hallmarked.lessons import MEMORY_FALLBACK, MEMORY_NOT_USED, MEMORY_USED
 from hallmarked.judging import (HUMAN_DECISIONS, JUDGING_VERSION, VERDICT_KEY, JudgeCall,
@@ -41,6 +41,8 @@ from hallmarked.reply import extract_json_text, extract_review_text, record_judg
 from hallmarked.roster import Roster, WorkerSpec, check_roster, preflight
 from hallmarked.rubric import load_rubric, rubric_hash
 from hallmarked.snapshot import GitError, GitSnapshot
+from hallmarked.triage import (SNAPSHOT_FILE, TRIAGE_KEY, TRIAGE_KIND, TriageSnapshot, feedback_lines,
+                               parse_triage, triage_final)
 from hallmarked.worker import clean_env, home_for, prepare_home
 
 ORCHESTRATOR_LOG = "orchestrator"
@@ -127,6 +129,7 @@ def build_feedback(check: ReviewCheck) -> str:
         for o in fc.outcomes:
             if not o.passed:
                 lines.append(f"- finding {fc.index} ({fc.status.value}): {o.name}: {o.detail}")
+    lines += feedback_lines(check)  # triage labels, duplicates and reply; none for a code-review check
     lines.append(f"- result: {check.passed} finding(s) passed, {check.fabricated} fabricated, "
                  f"{check.unsupported} unsupported; the review is not mechanically acceptable")
     return "\n".join(lines)
@@ -170,7 +173,7 @@ def _read_jsonl(path: Path) -> list[Any]:
 
 
 class _Job:
-    def __init__(self, job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Path,
+    def __init__(self, job_dir: Path, snapshot: GitSnapshot | TriageSnapshot, roster: Roster, rubric_dir: Path,
                  budgets: Budgets, private_key: bytes | None, message_files: dict[str, list[Path]] | None,
                  worker_cmd: list[str], *, offline: bool = False):
         """message_files: offline (echo) test hook, keyed by reviewer id (one file per attempt) or by
@@ -185,6 +188,7 @@ class _Job:
         self.lessons: dict[str, str] = {}  # reviewer id -> lessons text (memory block or its fallback)
         self.memory_roles: dict[str, dict] = {}  # reviewer id -> job.json memory entry
         self.rubric = load_rubric(rubric_dir)
+        self.triage = self.rubric.kind == TRIAGE_KIND  # issue triage: TriageSnapshot, triage schema and checks
         self.log = FindingsLog(job_dir / "findings" / f"{ORCHESTRATOR_LOG}.jsonl")
         self.summaries: list[ReviewSummary] = []
         self.records: dict[str, ReviewRecord] = {}  # worker id -> latest recorded attempt
@@ -271,9 +275,11 @@ class _Job:
     def _launch(self, writer: BundleWriter, w: WorkerSpec, attempt: int, feedback: str | None) -> _Run:
         files = self.message_files.get(w.id) or []
         message_file = str(files[attempt - 1]) if len(files) >= attempt else None
+        where = ({"kind": TRIAGE_KIND, "triage_dir": str(self.snapshot.root), "head_sha": self.snapshot.head_sha}
+                 if self.triage else {"repo_dir": str(self.snapshot.repo_dir), "base_sha": self.snapshot.base_sha,
+                                      "head_sha": self.snapshot.head_sha})
         spec = {"job_dir": str(self.job_dir), "worker": w.id, "attempt": attempt,
-                "provider": w.provider, "model": w.model, "repo_dir": str(self.snapshot.repo_dir),
-                "base_sha": self.snapshot.base_sha, "head_sha": self.snapshot.head_sha,
+                "provider": w.provider, "model": w.model, **where,
                 "rubric_dir": str(self.rubric_dir), "feedback": feedback, "message_file": message_file,
                 "turn_timeout_s": turn_timeout_for(self.budgets.worker_timeout_s),
                 "lessons": self.lessons.get(w.id, ""),
@@ -350,10 +356,15 @@ class _Job:
 
     def _seal_and_check(self, writer: BundleWriter, w: str, n: int, reply: str,
                         error: str | None) -> ReviewCheck:
-        text = extract_review_text(reply) if reply else ""
+        if not reply:
+            text = ""
+        else:
+            text = extract_json_text(reply, TRIAGE_KEY) if self.triage else extract_review_text(reply)
         record_reply(writer, w, n, reply, text, error=error)
-        check = check_review(text, self.snapshot, self.rubric)
-        review = parse_review(text)[0] if check.schema_valid else None
+        check = check_for_kind(self.rubric.kind, text, self.snapshot, self.rubric,
+                               self.snapshot.data if self.triage else None)
+        parse = parse_triage if self.triage else parse_review
+        review = parse(text)[0] if check.schema_valid else None
         writer.add_check(w, n, check, review, self.snapshot)
         model = next((x.model for x in self.roster.workers if x.id == w), "")
         if w not in self.records or n >= self.records[w].attempt:
@@ -551,7 +562,8 @@ class _Job:
     def final_review(self, writer: BundleWriter, reviews: list[ReviewRecord],
                      judged: list[JudgedFinding], job_id: str) -> tuple[list[str], bool]:
         """Write final_review.json/.md; returns (accepted review names, any review accepted)."""
-        data, text, accepted = assemble_final(reviews, judged, {
+        assemble = triage_final if self.triage else assemble_final
+        data, text, accepted = assemble(reviews, judged, {
             "id": job_id, "base_sha": self.snapshot.base_sha, "head_sha": self.snapshot.head_sha,
             "rubric": self.rubric.name})
         writer.add_json("final_review.json", data, kind="final_review")
@@ -568,7 +580,7 @@ def run_judging(job: _Job, writer: BundleWriter, reviews: list[ReviewRecord],
     return job.judge(writer, reviews, decide_fn)
 
 
-def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Path, budgets: Budgets, *,
+def run_job(job_dir: Path, snapshot: GitSnapshot | TriageSnapshot, roster: Roster, rubric_dir: Path, budgets: Budgets, *,
             allow_echo: bool = False, private_key: bytes | None = None,
             message_files: dict[str, list[Path]] | None = None,
             worker_cmd: list[str] | None = None, target: dict | None = None,
@@ -591,7 +603,11 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
     bundle as lessons/<id>.txt). `lessons` maps reviewer ids to lessons.build text (missing: "").
     A reviewer uses OpenMinion memory only when its provider is in `memory_providers` (from a
     verified probe bundle, lessons.memory_providers); otherwise the lessons go into its
-    instructions (the spec's fallback)."""
+    instructions (the spec's fallback).
+
+    Issue triage: a rubric of kind "triage" needs a TriageSnapshot (and only it takes one); job.json
+    then records "kind": "triage", its default target is the snapshot's repo, issue and head_sha,
+    and the bundle stores snapshot/triage.json beside the usual snapshot records."""
     job_dir = Path(job_dir).resolve()
     rubric_dir = Path(rubric_dir).resolve()
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -600,7 +616,11 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
     job = _Job(job_dir, snapshot, roster, rubric_dir, budgets, private_key, message_files, cmd,
                offline=verdict.offline)
     job.before_close = before_close
+    if job.triage != isinstance(snapshot, TriageSnapshot):
+        raise ValueError("a triage rubric needs a TriageSnapshot, and a TriageSnapshot needs a triage rubric")
     extra = dict(job_extra or {})
+    if "kind" in extra:
+        raise ValueError("job_extra may not set kind (it follows the rubric)")
     if canary_plan is not None and "canary" not in extra:
         raise ValueError("canary_plan requires job_extra canary")
     if canned_reviews is not None and extra.get("canary") != "judge":
@@ -637,8 +657,10 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
         "judging_version": JUDGING_VERSION,
         "rubric": job.rubric.model_dump(),
         "rubric_hash": rubric_hash(rubric_dir),
-        "target": dict(target) if target is not None else {
-            "repo": Path(snapshot.repo_dir).name, "base": snapshot.base_sha, "head": snapshot.head_sha},
+        "target": dict(target) if target is not None else (
+            {"repo": snapshot.data.repo, "issue": snapshot.data.issue.number, "head_sha": snapshot.head_sha}
+            if job.triage else
+            {"repo": Path(snapshot.repo_dir).name, "base": snapshot.base_sha, "head": snapshot.head_sha}),
         "roster": roster.model_dump(),
         "budgets": asdict(budgets),
         "openminion_version": openminion_version(),
@@ -652,6 +674,7 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
                    "memory": (MEMORY_NOT_USED if not memory_used else
                               memory_used.pop() if len(memory_used) == 1 else "mixed")},
         "memory": job.memory_roles,
+        **({"kind": TRIAGE_KIND} if job.triage else {}),
     }
     if "canary_plan" in extra:
         raise ValueError("job_extra may not set core job.json keys: canary_plan (pass canary_plan=)")
@@ -665,12 +688,14 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
     if reasons:
         return job._finish(writer, "blocked", reasons)
 
+    # a triage snapshot whose tree names a file without its text raises LookupError
+    snapshot_errors = (GitError, OSError, LookupError, ValueError) if job.triage else (GitError, OSError)
     try:  # read (and cache) everything the bundle and the checks need from git before any paid call
         snapshot.tree()
         snapshot.identifiers()
         snapshot.changed()
         _ = snapshot.diff
-    except (GitError, OSError) as exc:
+    except snapshot_errors as exc:
         return job._finish(writer, "blocked", [scrub(f"snapshot failed: {exc}")[:_ERR_MAX]])
 
     reasons = job._preflight_all(writer, reviewers=canned_reviews is None)
@@ -678,6 +703,8 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
         return job._finish(writer, "blocked", reasons)
 
     writer.add_snapshot(snapshot)
+    if job.triage:
+        writer.add_snapshot_json(SNAPSHOT_FILE, snapshot.data.model_dump(mode="json"))
     if canned_reviews is not None:
         for w in roster.workers:
             job._seal_and_check(writer, w.id, 1, canned_reviews[w.id], None)

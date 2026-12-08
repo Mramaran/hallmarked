@@ -58,7 +58,9 @@ def _overlaps(start: int, end: int, ranges: list[tuple[int, int]]) -> bool:
     return any(start <= hi and end >= lo for lo, hi in ranges)
 
 
-def check_finding(f: Finding, index: int, src: SnapshotSource, cfg: CheckConfig) -> FindingCheck:
+def check_finding(f: Finding, index: int, src: SnapshotSource, cfg: CheckConfig, *,
+                  diff_scope: bool = True) -> FindingCheck:
+    """`diff_scope=False` (issue triage: there is no change) skips the in_diff step."""
     result = FindingCheck(index=index, status=FindingStatus.upheld, outcomes=[])
 
     def step(name: str, passed: bool, detail: str, fail: FindingStatus | None = None) -> bool:
@@ -118,7 +120,7 @@ def check_finding(f: Finding, index: int, src: SnapshotSource, cfg: CheckConfig)
             return result
 
     in_diff = _overlaps(start, end, src.changed().get(f.file, []))
-    if not step("in_diff", in_diff or f.outside_diff,
+    if diff_scope and not step("in_diff", in_diff or f.outside_diff,
                 f"lines {start}-{end} overlap the change" if in_diff else
                 (f"lines {start}-{end} are outside the change, declared by outside_diff" if f.outside_diff
                  else f"lines {start}-{end} are outside the change and outside_diff is not set"),
@@ -154,3 +156,18 @@ def check_review(raw_text: str, src: SnapshotSource, rubric: Rubric) -> ReviewCh
         mechanically_acceptable=fabricated <= acc.max_fabricated and (
             passed >= acc.min_passed or (review.no_issues_found and acc.allow_no_issues)),
     )
+
+
+def check_for_kind(kind: str | None, raw_text: str, src: SnapshotSource, rubric: Rubric,
+                   triage_data=None) -> ReviewCheck:
+    """Dispatch by rubric kind: None is code review (check_review, unchanged); "triage" is issue
+    triage (triage.check_triage against `triage_data`, the snapshot's TriageData)."""
+    if kind is None:
+        return check_review(raw_text, src, rubric)
+    if kind == "triage":
+        from hallmarked.triage import check_triage  # triage imports this module
+
+        if triage_data is None:
+            raise ValueError("a triage check needs the triage snapshot data")
+        return check_triage(raw_text, src, triage_data, rubric)
+    raise ValueError(f"unknown rubric kind {kind!r}")

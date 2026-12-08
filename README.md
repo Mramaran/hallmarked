@@ -177,6 +177,10 @@ uv run hallmarked review ... --allow-echo --message-file w1=review.json --messag
 
 Without verdict files echo judges return no verdict (their votes show as `failed`), every finding is disputed and the job exits 5. `rosters/example.yaml` has three echo judges (`j1`, `j2` and `j3`, the latter available as second opinion).
 
+### The `triage` command
+
+`hallmarked triage --issue OWNER/REPO#N --roster R --out OUT [--key KEY]` triages a GitHub issue with the `rubrics/issue-triage` rubric. The issue, the repository's labels, its open and 100 most recently updated closed issues, the default branch's head commit and that commit's text files are read once with `gh api --method GET` calls into `~/.cache/hallmarked/triage/OWNER__REPO/issue-N` (`--cache` changes the folder); `--snapshot DIR` uses a recorded snapshot instead (for example `fixtures/triage/openminion-1030`, see its README). Each worker replies with `summary`, `proposed_labels`, `duplicates` (`{issue, reason}`), `findings` (the code-review finding shape, citing files at the pinned commit) and `reply_draft`. Mechanical checks: a label outside the repository's label set and a duplicate number that is not an issue in the snapshot are `fabricated`; a duplicate naming the issue itself or without a reason, and an empty reply draft, are `unsupported`; findings get the code-review finding checks against the pinned tree, without the diff step (a triage has no change). Judges vote on upheld file references as in review; a triage is accepted when nothing in it is fabricated, its reply draft is not empty and, if it cites files, a finding was upheld. `final_review.json` adds a `triage` list with each accepted triage's labels, duplicates and reply draft. Nothing is posted. Exit codes and the echo options are those of `review`.
+
 ### The `canary` command
 
 `hallmarked canary --kind KIND --roster ROSTER --out OUT [--key KEY] [--allow-echo ...]` runs a known-answer job on a small repository that Hallmarked builds itself (fixed commits, so the SHAs never change) and writes an ordinary bundle with `canary.json` holding the scores:
@@ -258,6 +262,8 @@ lessons/<worker>.txt            the lessons text the reviewer got (empty when th
 preflight/<id>.judge.json       the doctor result of a judge home (also for a reviewer used as second opinion)
 ```
 
+Triage bundles (`job.json` `"kind": "triage"`, rubric `kind: triage`) also hold `snapshot/triage.json` (the issue, label set, issue list, pinned commit and tree); their `snapshot/meta.json` has base and head both the pinned commit and no changed ranges, `snapshot/pr.diff` is empty, and the target is `{repo, issue, head_sha}`.
+
 In `job.json` the target is `{repo (folder name only), base, head, base_sha, head_sha}` for `--repo` and `{remote_url, pr, base_branch, base_sha, head_sha}` for `--pr`.
 
 ## What `verify` proves
@@ -279,6 +285,8 @@ So a changed vote, decision, outcome, merged finding, roster verdict, dropped re
 What is not re-derived, because it records what happened at run time: the budget counters in `result.json` (`model_calls`, `tokens`, `elapsed_s`) and which budget `stopped_by` names (verify checks only that a `budget_exceeded` job names one and a finished job names none), and error texts (each judge call's `error`, each review summary's `error`, `reasons` of a blocked or budget-stopped job). Votes and statuses never depend on them. `preflight/`, `feedback/` and `findings/` are logs covered only by their hashes and the signature. A human decision is taken as recorded: `verify` proves it was applied to a finding that was really disputed, not that a person typed it.
 
 When `job.json` records `memory` (jobs from plan 4 on), a last stage, `roles`, checks that each reviewer's `lessons/<worker>.txt` exists and hashes to its recorded `lessons_sha256`; bundles without the key skip it.
+
+For a triage bundle, `recheck` and `judging` re-derive with the triage schema, checks and final record, reading the label set and issue list from `snapshot/triage.json`, so a changed label set, duplicate list or triage check record fails verification. A last stage, `triage`, checks that `snapshot/triage.json` is valid and matches `tree.txt`, `meta.json`, the empty diff and the job's target, and that the job's `kind` and its rubric's `kind` agree (both absent for code review).
 
 The stated limit: whoever holds the signing key can rewrite a whole bundle, rebuild the chain and sign it again. Pinning the public key tells you who signed, not that the signer was honest. The second anchor is committed git history: commit the bundle (and the public key) and later changes show up as history. `--deep` additionally ties the snapshot to a repository you have on disk.
 

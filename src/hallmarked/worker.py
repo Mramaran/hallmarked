@@ -13,6 +13,8 @@ The spec is JSON written by the orchestrator:
   lessons (str|null; reviewer only, see hallmarked.lessons), memory ("fallback:lessons_file" default:
   the lessons are appended to the instructions | "used": they are pinned as an OpenMinion memory block
   instead, only for providers a verified probe showed memory reaching turns).
+  kind ("triage" | absent): issue triage; the reviewer then reads `triage_dir` (a triage snapshot
+  folder, hallmarked.triage) instead of repo_dir/base_sha, with the triage tools and message.
 Judges get no snapshot tools and need no repository.
 Output: <job_dir>/out/<out_name>.json with worker, attempt, reply,
 error, stats, run_id, elapsed_s, openminion_version. Exit 0 when a reply was
@@ -242,16 +244,17 @@ def _write_out(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
-def build_message(feedback: str | None, message_file: str | None) -> str:
-    """The turn's user message; revision feedback goes here (never into the instructions),
-    capped at FEEDBACK_MAX characters including the truncation marker."""
+def build_message(feedback: str | None, message_file: str | None, base: str = SKILL_MESSAGE) -> str:
+    """The turn's user message (`base`, the code-review message unless given); revision feedback
+    goes here (never into the instructions), capped at FEEDBACK_MAX characters including the
+    truncation marker."""
     if message_file:
         return Path(message_file).read_text(encoding="utf-8")
     if not feedback:
-        return SKILL_MESSAGE
+        return base
     if len(feedback) > FEEDBACK_MAX:
         feedback = feedback[:FEEDBACK_MAX - len(_TRUNCATED)] + _TRUNCATED
-    return f"{SKILL_MESSAGE}\n\n{feedback}"
+    return f"{base}\n\n{feedback}"
 
 
 
@@ -282,6 +285,14 @@ def agent_arguments(spec: dict) -> dict:
         if not isinstance(message, str) or not message.strip():
             raise WorkerSetupError("a judge spec needs `message` (or message_file for echo)")
         return {"instructions": instructions, "tools": [], "message": message}
+    if spec.get("kind") == "triage":
+        from hallmarked.triage import TRIAGE_MESSAGE, TriageSnapshot, build_triage_tools
+
+        snap = TriageSnapshot(Path(spec["triage_dir"]))
+        return {"instructions": instructions, "tools": build_triage_tools(snap),
+                "message": build_message(spec.get("feedback"), spec.get("message_file"), TRIAGE_MESSAGE)}
+    if spec.get("kind") is not None:
+        raise WorkerSetupError(f"unknown job kind {spec['kind']!r}")
     from hallmarked.snapshot import GitSnapshot
     from hallmarked.tools import build_agent_tools
 

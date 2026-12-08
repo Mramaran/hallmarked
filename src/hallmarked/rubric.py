@@ -4,7 +4,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel
+from typing import Literal
+
+from pydantic import BaseModel, model_serializer
 
 from hallmarked.canon import sha256_hex
 
@@ -26,9 +28,19 @@ class AcceptConfig(BaseModel):
 class Rubric(BaseModel):
     name: str
     version: int
+    # None: code review. "triage": issue triage (hallmarked.triage). Left out of the dump when None,
+    # so code-review rubrics (and the job.json that records them) are unchanged.
+    kind: Literal["triage"] | None = None
     checks: CheckConfig = CheckConfig()
     accept: AcceptConfig = AcceptConfig()
     judge_questions: list[str] = []
+
+    @model_serializer(mode="wrap")
+    def _drop_unset_kind(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and data.get("kind") is None:
+            data.pop("kind", None)
+        return data
 
 
 def load_rubric(rubric_dir: Path) -> Rubric:

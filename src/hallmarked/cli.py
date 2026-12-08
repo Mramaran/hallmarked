@@ -1,4 +1,4 @@
-"""Command line interface: keygen, check, review, canary, probe, verify, report, mcp serve."""
+"""Command line interface: keygen, check, review, triage, canary, probe, verify, report, mcp serve."""
 from __future__ import annotations
 
 import json
@@ -24,6 +24,7 @@ from hallmarked.roster import check_roster, load_roster
 from hallmarked.rubric import load_rubric, rubric_hash
 from hallmarked.signing import load_key, sign, write_keypair
 from hallmarked.snapshot import GitSnapshot
+from hallmarked.triage import TriageSnapshot, fetch_triage_snapshot, parse_issue_target
 from hallmarked.worker import prepare_home
 from hallmarked.verify import verify_bundle, verify_deep
 
@@ -220,6 +221,57 @@ def _has_terminal() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
+def _run_and_report(out: Path, snap, ros, rubric: Path, budgets: Budgets, *, allow_echo: bool,
+                    private_raw: bytes | None, messages: dict[str, list[Path]], target: dict,
+                    interactive: bool, lessons_text: dict[str, str] | None = None,
+                    memory_providers: frozenset[str] = frozenset()) -> None:
+    """Run the job and print its reviews, judged findings and status; exits with _REVIEW_EXIT
+    (shared by review and triage)."""
+    try:
+        result = run_job(out, snap, ros, rubric, budgets, allow_echo=allow_echo,
+                         private_key=private_raw, message_files=messages, target=target,
+                         decide_fn=human_decider() if interactive else None,
+                         lessons=lessons_text, memory_providers=memory_providers)
+    except KeyboardInterrupt:  # Ctrl-C (e.g. at the --interactive prompt): abort, the bundle stays unclosed
+        typer.echo(f"interrupted; bundle at {out / 'bundle'} is incomplete", err=True)
+        raise typer.Exit(130)
+    except Exception as e:  # noqa: BLE001 - the bundle is left unclosed; report it, never a traceback
+        where = (f"bundle at {out / 'bundle'} is incomplete and will not verify"
+                 if (out / "bundle" / "job.json").exists() else "job failed before the bundle was created")
+        raise _die(f"job failed: {type(e).__name__}: {_one_line(str(e))} ({where})")
+
+    try:
+        meta = json.loads((result.bundle_root / "job.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        meta = {}
+    labels = "".join(f" [{k}]" for k in ("offline", "reduced") if isinstance(meta, dict) and meta.get(k) is True)
+
+    for r in result.reviews:
+        if r.error:
+            state = "error"
+        elif not r.schema_valid:
+            state = "schema_invalid"
+        else:
+            state = "acceptable" if r.mechanically_acceptable else "not_acceptable"
+        line = f"{r.worker} {r.attempt} {state}  passed {r.passed}  fabricated {r.fabricated}  unsupported {r.unsupported}"
+        if r.error:
+            line += f"  ({_one_line(r.error)[:200]})"
+        typer.echo(line + labels)
+    try:
+        judging = json.loads((result.bundle_root / "judging.json").read_text(encoding="utf-8"))
+        judged = judging["findings"] if isinstance(judging, dict) else []
+    except (OSError, ValueError, KeyError):
+        judged = []
+    for f in judged:
+        typer.echo(_finding_line(f, labels))
+    if (result.bundle_root / "final_review.md").is_file():
+        typer.echo(f"final review: {result.bundle_root / 'final_review.md'}")
+    typer.echo(f"job status: {result.status}{labels}")
+    typer.echo(f"bundle: {result.bundle_root}")
+    typer.echo(f"root hash: {result.root_hash}")
+    raise typer.Exit(_REVIEW_EXIT[result.status])
+
+
 @app.command()
 def review(
     pr: Optional[str] = typer.Option(None, "--pr", help="GitHub pull request as OWNER/REPO#N (fetched with git only)."),
@@ -353,49 +405,88 @@ def review(
 
     budgets = Budgets(max_model_calls=max_model_calls, max_tokens=max_tokens, wall_clock_s=wall_clock_s,
                       worker_timeout_s=worker_timeout_s, preflight_timeout_s=preflight_timeout_s)
-    try:
-        result = run_job(out, snap, ros, rubric, budgets, allow_echo=allow_echo,
-                         private_key=private_raw, message_files=messages, target=target,
-                         decide_fn=human_decider() if interactive else None,
-                         lessons=lessons_text, memory_providers=memory_providers)
-    except KeyboardInterrupt:  # Ctrl-C (e.g. at the --interactive prompt): abort, the bundle stays unclosed
-        typer.echo(f"interrupted; bundle at {out / 'bundle'} is incomplete", err=True)
-        raise typer.Exit(130)
-    except Exception as e:  # noqa: BLE001 - the bundle is left unclosed; report it, never a traceback
-        where = (f"bundle at {out / 'bundle'} is incomplete and will not verify"
-                 if (out / "bundle" / "job.json").exists() else "job failed before the bundle was created")
-        raise _die(f"job failed: {type(e).__name__}: {_one_line(str(e))} ({where})")
+    _run_and_report(out, snap, ros, rubric, budgets, allow_echo=allow_echo, private_raw=private_raw,
+                    messages=messages, target=target, interactive=interactive, lessons_text=lessons_text,
+                    memory_providers=memory_providers)
 
-    try:
-        meta = json.loads((result.bundle_root / "job.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        meta = {}
-    labels = "".join(f" [{k}]" for k in ("offline", "reduced") if isinstance(meta, dict) and meta.get(k) is True)
 
-    for r in result.reviews:
-        if r.error:
-            state = "error"
-        elif not r.schema_valid:
-            state = "schema_invalid"
+@app.command()
+def triage(
+    issue: Optional[str] = typer.Option(
+        None, "--issue", help="GitHub issue as OWNER/REPO#N, read with `gh api` GET calls into --cache."),
+    snapshot: Optional[Path] = typer.Option(
+        None, "--snapshot", help="A recorded triage snapshot folder (triage.json + files/), e.g. fixtures/triage/..."),
+    cache: Optional[Path] = typer.Option(
+        None, "--cache", help="Only with --issue: snapshot cache folder (default ~/.cache/hallmarked/triage)."),
+    roster: Path = typer.Option(..., "--roster", help="Roster YAML file (see rosters/example.yaml)."),
+    rubric: Path = typer.Option(Path("rubrics/issue-triage"), "--rubric", help="Triage rubric folder."),
+    out: Path = typer.Option(..., "--out", help="New job folder (must not exist); the bundle is written to OUT/bundle."),
+    key: Optional[Path] = typer.Option(None, "--key", help="Private key file; signs the bundle."),
+    allow_echo: bool = typer.Option(False, "--allow-echo", help="Allow the offline echo provider (marks the job offline)."),
+    message_file: list[str] = typer.Option(
+        [], "--message-file", help="With --allow-echo: WORKER=PATH, the text an echo worker sends on attempt 1 (repeatable)."),
+    judge_message_file: list[str] = typer.Option(
+        [], "--judge-message-file", help="With --allow-echo: NAME=PATH for one echo judge call, as for review."),
+    interactive: bool = typer.Option(
+        False, "--interactive", help="Ask a human to settle each disputed finding; needs a terminal."),
+    max_model_calls: int = typer.Option(60, "--max-model-calls", min=1, help="Budget: model calls."),
+    max_tokens: int = typer.Option(400_000, "--max-tokens", min=1, help="Budget: tokens."),
+    wall_clock_s: float = typer.Option(1800, "--wall-clock-s", min=1, help="Budget: seconds."),
+    worker_timeout_s: float = typer.Option(900, "--worker-timeout-s", min=60, help="Seconds per worker attempt."),
+    preflight_timeout_s: float = typer.Option(600, "--preflight-timeout-s", min=1, help="Seconds per preflight."),
+) -> None:
+    """Triage a GitHub issue: reviewer workers propose labels, duplicates, file references and a reply
+    draft on a pinned snapshot; every item is checked, file references are judged, and a signed
+    bundle is written. Nothing is posted. Exit codes as for review."""
+    if (issue is None) == (snapshot is None):
+        raise _die("give exactly one of --issue OWNER/REPO#N and --snapshot DIR")
+    if cache is not None and issue is None:
+        raise _die("--cache is only valid with --issue")
+    if message_file and not allow_echo:
+        raise _die("--message-file needs --allow-echo")
+    if judge_message_file and not allow_echo:
+        raise _die("--judge-message-file needs --allow-echo")
+    if interactive and not _has_terminal():
+        raise _die("--interactive needs a terminal on stdin and stdout")
+    if out.exists():
+        raise _die(f"output folder already exists: {out}")
+    try:
+        ros = load_roster(roster)
+    except Exception as e:
+        raise _die(f"cannot load roster {roster}: {_one_line(str(e))}")
+    messages = _parse_message_files(message_file, {w.id for w in ros.workers})
+    for name, paths in _parse_judge_message_files(judge_message_file).items():
+        if name in messages:
+            raise _die(f"--judge-message-file name {name!r} clashes with a worker id")
+        messages[name] = paths
+    try:
+        if load_rubric(rubric).kind != "triage":
+            raise ValueError("criteria.yaml does not say kind: triage")
+    except Exception as e:
+        raise _die(f"cannot load triage rubric {rubric}: {_one_line(str(e))}")
+    private_raw = None
+    if key is not None:
+        try:
+            private_raw = load_key(key)
+            sign(private_raw, b"hallmarked key check")
+        except Exception as e:
+            raise _die(f"cannot read private key: {e}")
+    for warning in check_roster(ros, allow_echo).warnings:
+        typer.echo(f"roster warning: {warning}")
+    try:
+        if issue is not None:
+            owner_repo, number = parse_issue_target(issue)
+            snap = fetch_triage_snapshot(owner_repo, number,
+                                         cache or Path.home() / ".cache" / "hallmarked" / "triage")
         else:
-            state = "acceptable" if r.mechanically_acceptable else "not_acceptable"
-        line = f"{r.worker} {r.attempt} {state}  passed {r.passed}  fabricated {r.fabricated}  unsupported {r.unsupported}"
-        if r.error:
-            line += f"  ({_one_line(r.error)[:200]})"
-        typer.echo(line + labels)
-    try:
-        judging = json.loads((result.bundle_root / "judging.json").read_text(encoding="utf-8"))
-        judged = judging["findings"] if isinstance(judging, dict) else []
-    except (OSError, ValueError, KeyError):
-        judged = []
-    for f in judged:
-        typer.echo(_finding_line(f, labels))
-    if (result.bundle_root / "final_review.md").is_file():
-        typer.echo(f"final review: {result.bundle_root / 'final_review.md'}")
-    typer.echo(f"job status: {result.status}{labels}")
-    typer.echo(f"bundle: {result.bundle_root}")
-    typer.echo(f"root hash: {result.root_hash}")
-    raise typer.Exit(_REVIEW_EXIT[result.status])
+            snap = TriageSnapshot(snapshot)
+    except Exception as e:
+        raise _die(f"cannot read the triage snapshot: {_one_line(str(e))}")
+    target = {"repo": snap.data.repo, "issue": snap.data.issue.number, "head_sha": snap.head_sha}
+    budgets = Budgets(max_model_calls=max_model_calls, max_tokens=max_tokens, wall_clock_s=wall_clock_s,
+                      worker_timeout_s=worker_timeout_s, preflight_timeout_s=preflight_timeout_s)
+    _run_and_report(out, snap, ros, rubric, budgets, allow_echo=allow_echo, private_raw=private_raw,
+                    messages=messages, target=target, interactive=interactive)
 
 
 _CANARY_EXIT = {"accepted": 0, "rejected": 0, "disputed": 0, "blocked": 3, "budget_exceeded": 4}
