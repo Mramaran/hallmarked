@@ -97,32 +97,48 @@ def render_body(final_review_md: str, *, job_id: str, root_hash: str, rechecked:
     """The final review plus a line saying how to re-check it."""
     line = (f"Verified offline with `hallmarked verify` against the pinned key "
             f"(job {job_id}, root hash {root_hash}, {rechecked} review(s) re-checked).")
-    return f"{final_review_md.rstrip()}\n\n---\n{line}\n"
+    return f"{final_review_md.strip()}\n\n---\n{line}"  # OpenMinion strips the body; show what it posts
 
 
-def make_approval_callback(repo: str, pr: int, body: str, typed: str) -> ApprovalCallback:
-    """Approves only the OpenMinion tool and arguments the human saw, and only if they typed `yes`."""
-    owner, name = repo.split("/", 1)
-    seen = {"owner": owner, "repo": name, "number": pr, "body": body}
+class OneShotApproval:
+    """Approves at most one call: the OpenMinion tool with exactly the owner, repo, PR and body the
+    human saw, and only if they typed `yes`. Every later call is refused. `calls` records each ask."""
 
-    def approve(tool_name: str, args: dict, approval_id: str = "") -> bool:
-        if typed != TYPED_YES or tool_name != POST_TOOL or not isinstance(args, dict):
-            return False
-        return all(args.get(k) == v for k, v in seen.items())
-    return approve
+    def __init__(self, repo: str, pr: int, body: str, typed: str):
+        owner, name = repo.split("/", 1)
+        self._seen = {"owner": owner, "repo": name, "number": pr, "body": body}
+        self._typed = typed
+        self.calls: list[dict[str, Any]] = []
+
+    @property
+    def approved_count(self) -> int:
+        return sum(1 for c in self.calls if c["approved"])
+
+    def __call__(self, tool_name: str, args: dict, approval_id: str = "") -> bool:
+        ok = (self._typed == TYPED_YES and self.approved_count == 0 and tool_name == POST_TOOL
+              and isinstance(args, dict) and all(args.get(k) == v for k, v in self._seen.items()))
+        self.calls.append({"tool": tool_name, "approved": ok})
+        return ok
+
+
+def make_approval_callback(repo: str, pr: int, body: str, typed: str) -> OneShotApproval:
+    return OneShotApproval(repo, pr, body, typed)
 
 
 def openminion_sender(repo: str, pr: int, body: str, approval_callback: ApprovalCallback) -> dict:
     """Default sender: OpenMinion's `github.post_pr_review` through an Agent whose run takes the
-    approval callback. The model is only told to make that one call; the callback refuses any
-    other arguments. The tool result is not exposed by Agent.run, so `ok` stays None."""
+    approval callback. The model is only told to make that one call; the callback refuses other
+    arguments and any second call. Agent.run does not expose the tool result, so a run whose
+    callback approved the call reports ok None (unconfirmed). A run where the callback never approved
+    reports ok False; if it was never even asked, OpenMinion's permission mode let a write through
+    unconfirmed, so `possibly_sent` is True and the PR must be checked."""
     from openminion import Agent  # lazy: importing openminion is slow
 
     owner, name = repo.split("/", 1)
     calls: list[dict[str, Any]] = []
 
     def recording(tool_name: str, args: dict, approval_id: str = "") -> bool:
-        approved = approval_callback(tool_name, args, approval_id)
+        approved = bool(approval_callback(tool_name, args, approval_id))
         calls.append({"tool": tool_name, "approved": approved})
         return approved
 
@@ -135,7 +151,15 @@ def openminion_sender(repo: str, pr: int, body: str, approval_callback: Approval
         reply = res.text if isinstance(res.text, str) else str(res.text)
     finally:
         agent.close()
-    return {"ok": None, "approval_calls": calls, "reply": scrub(reply)[:2000]}
+    out: dict[str, Any] = {"approval_calls": calls, "reply": scrub(reply)[:2000]}
+    if any(c["approved"] for c in calls):
+        return {**out, "ok": None}
+    if not calls:
+        return {**out, "ok": False, "possibly_sent": True,
+                "error": "OpenMinion never asked for approval, so the shown repo, PR and body were not checked; "
+                         "its permission mode may have let the write through. Check the PR."}
+    return {**out, "ok": False, "possibly_sent": False,
+            "error": "the approval callback refused every call (arguments differed from what was shown)"}
 
 
 def _verify_line(report: Any) -> tuple[bool, str]:

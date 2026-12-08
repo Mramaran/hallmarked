@@ -377,3 +377,94 @@ def test_cli_other_repo_exit_2(cli_env, cli_bundle, tmp_path, monkeypatch, fake_
     args[args.index("--post-repo") + 1] = "octo/other"
     res = runner.invoke(app, args, input="yes\n")
     assert res.exit_code == 2 and fake_sender.calls == []
+
+
+# -- fix round 1: callback against OpenMinion's own argument normalisation --------------------
+
+def test_body_has_no_surrounding_whitespace(make_bundle, keys, tmp_path):
+    outcome, _ = go(make_bundle().bundle_root, keys, tmp_path, FakeSender())
+    assert outcome.body == outcome.body.strip()
+
+
+def test_callback_approves_openminion_validated_args(make_bundle, keys, tmp_path):
+    from openminion.tools.github.schemas import GithubPostPrReviewArgs
+    sender = FakeSender()
+    outcome, _ = go(make_bundle().bundle_root, keys, tmp_path, sender)
+    validated = GithubPostPrReviewArgs.model_validate(
+        {"owner": "octo", "repo": "widgets", "number": 7, "event": "COMMENT", "body": outcome.body}).model_dump()
+    assert validated["body"] == outcome.body  # normalisation leaves the shown body unchanged
+    cb = make_approval_callback("octo/widgets", 7, outcome.body, "yes")
+    assert cb(post_mod.POST_TOOL, validated, "a") is True
+
+
+def test_callback_is_one_shot():
+    ok = {"owner": "octo", "repo": "widgets", "number": 7, "body": "text"}
+    cb = make_approval_callback("octo/widgets", 7, "text", "yes")
+    assert cb(post_mod.POST_TOOL, ok, "a") is True
+    assert cb(post_mod.POST_TOOL, ok, "b") is False
+    assert cb(post_mod.POST_TOOL, ok, "c") is False
+    assert cb.approved_count == 1 and len(cb.calls) == 3
+
+
+def test_refused_call_does_not_use_up_the_approval():
+    ok = {"owner": "octo", "repo": "widgets", "number": 7, "body": "text"}
+    cb = make_approval_callback("octo/widgets", 7, "text", "yes")
+    assert cb(post_mod.POST_TOOL, {**ok, "body": "x"}, "a") is False
+    assert cb(post_mod.POST_TOOL, ok, "b") is True
+
+
+def _fake_openminion(monkeypatch, behaviour):
+    import sys
+    import types
+
+    class Agent:
+        def __init__(self, **kw):
+            self.kw = kw
+
+        def run(self, message, approval_callback=None):
+            behaviour(json.loads(message), approval_callback)
+            return types.SimpleNamespace(text="done")
+
+        def close(self):
+            pass
+
+    mod = types.ModuleType("openminion")
+    mod.Agent = Agent
+    monkeypatch.setitem(sys.modules, "openminion", mod)
+
+
+def _args(m):
+    return {k: m[k] for k in ("owner", "repo", "number", "body")}
+
+
+def test_default_sender_ok_none_when_callback_approved_once(monkeypatch):
+    def behaviour(m, cb):
+        assert cb(post_mod.POST_TOOL, _args(m), "a") is True
+        assert cb(post_mod.POST_TOOL, _args(m), "b") is False  # a repeated write is refused
+    _fake_openminion(monkeypatch, behaviour)
+    r = post_mod.openminion_sender("octo/widgets", 7, "text", make_approval_callback("octo/widgets", 7, "text", "yes"))
+    assert r["ok"] is None and [c["approved"] for c in r["approval_calls"]] == [True, False]
+
+
+def test_default_sender_false_when_callback_never_asked(monkeypatch):
+    _fake_openminion(monkeypatch, lambda m, cb: None)
+    r = post_mod.openminion_sender("octo/widgets", 7, "text", make_approval_callback("octo/widgets", 7, "text", "yes"))
+    assert r["ok"] is False and r["possibly_sent"] is True and "Check the PR" in r["error"]
+
+
+def test_default_sender_false_when_args_changed(monkeypatch):
+    def behaviour(m, cb):
+        assert cb(post_mod.POST_TOOL, {**_args(m), "body": "other"}, "a") is False
+    _fake_openminion(monkeypatch, behaviour)
+    r = post_mod.openminion_sender("octo/widgets", 7, "text", make_approval_callback("octo/widgets", 7, "text", "yes"))
+    assert r["ok"] is False and r["possibly_sent"] is False
+
+
+def test_cli_unsent_result_exits_1_and_record_says_not_sent(cli_env, cli_bundle, tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_mod, "_has_terminal", lambda: True)
+    s = FakeSender(result={"ok": False, "possibly_sent": True, "error": "never asked"})
+    monkeypatch.setattr(post_mod, "openminion_sender", s)
+    res = runner.invoke(app, cli_args(cli_env, cli_bundle.bundle_root, tmp_path), input="yes\n")
+    assert res.exit_code == 1 and "NOT posted" in res.output and "check the PR" in res.output
+    rec = tmp_path / "posts" / cli_bundle.bundle_root.parent.name
+    assert json.loads((rec / "post.json").read_text(encoding="utf-8"))["result"]["ok"] is False
