@@ -1,4 +1,6 @@
 import json
+import os
+import time
 from pathlib import Path
 
 import pytest
@@ -169,11 +171,27 @@ def test_cli_probe_end_to_end_offline(tmp_path, monkeypatch):
 # -- slow: real subprocesses ------------------------------------------------------------------
 
 @pytest.mark.slow
-def test_dummy_probes_statuses_scrubbing_and_verify(tmp_path):
+def test_dummy_probes_statuses_scrubbing_and_verify(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
+    pidfile = tmp_path / "pids.txt"
+    monkeypatch.setenv("HALLMARKED_TEST_PIDFILE", str(pidfile))
     priv, pub = generate_keypair()
+    t0 = time.monotonic()
     bundle = run_probes(DUMMIES, {"echo": home}, tmp_path / "job", priv, allow_echo=True, timeout_s=3)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 25, elapsed  # the sleeper would take 60 s if the timeout did not kill it
+    pids = [int(x) for x in pidfile.read_text().split()]
+    assert len(pids) == 2
+    deadline = time.monotonic() + 5
+    for pid in pids:  # probe process and its same-group grandchild must both be gone
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            assert time.monotonic() < deadline, f"pid {pid} still alive after the timeout kill"
+            time.sleep(0.1)
     assert bundle == tmp_path / "job" / "bundle"
     assert not (tmp_path / "job" / "scratch").exists()
     report = verify_bundle(bundle, pub)
@@ -181,7 +199,12 @@ def test_dummy_probes_statuses_scrubbing_and_verify(tmp_path):
     got = {p.name: json.loads(p.read_text()) for p in (bundle / "probes").glob("*.json")}
     assert {k: v["status"] for k, v in got.items()} == {
         "dummy.succeeds.echo.json": "worked", "dummy.raises.echo.json": "failed",
-        "dummy.sleeps.echo.json": "failed", "dummy.prints_key.echo.json": "worked_with_workaround"}
+        "dummy.sleeps.echo.json": "failed", "dummy.prints_key.echo.json": "worked",
+        "dummy.hard_crash.echo.json": "failed"}
+    assert 3000 <= got["dummy.sleeps.echo.json"]["duration_ms"] < 15000
+    crash = got["dummy.hard_crash.echo.json"]
+    assert crash["reason"].startswith("probe process exited 3 without a result")
+    assert "\n" not in crash["reason"] and "second line" in crash["reason"] and FAKE_KEY not in crash["reason"]
     assert got["dummy.sleeps.echo.json"]["reason"] == "timeout"
     assert got["dummy.raises.echo.json"]["reason"].startswith("RuntimeError: boom second line")
     assert all(v["offline"] and v["provider"] == "echo" for v in got.values())

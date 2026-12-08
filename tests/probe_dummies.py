@@ -1,5 +1,7 @@
 """Dummy probes for tests/test_probes_base.py; imported by the probe subprocess through sys_path."""
 import os
+import subprocess
+import sys
 import time
 
 from hallmarked.probes.base import ProbeContext, ProbeResult
@@ -32,6 +34,10 @@ class Sleeps:
     block, name, needs_live = "dummy", "sleeps", False
 
     def run(self, ctx):
+        # a grandchild in the same process group: only a group kill removes it
+        grand = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        with open(os.environ["HALLMARKED_TEST_PIDFILE"], "w") as fh:
+            fh.write(f"{os.getpid()} {grand.pid}")
         time.sleep(60)
         return _ok(ctx, self.name)
 
@@ -43,8 +49,7 @@ class PrintsKey:
         print(f"my key is {FAKE_KEY}")
         with ctx.log.call("dummy", "op", ctx.provider, ctx.model) as rec:
             rec["message"] = f"used {FAKE_KEY}"
-        return _ok(ctx, self.name, status="worked_with_workaround", reason=f"retried with {FAKE_KEY}",
-                   details={"echoed": FAKE_KEY, "nested": [{"k": f"Bearer {FAKE_KEY}"}]})
+        return _ok(ctx, self.name, details={"echoed": FAKE_KEY, "nested": [{"k": f"Bearer {FAKE_KEY}"}]})
 
 
 class NeedsLive:
@@ -61,7 +66,16 @@ class Garbage:
         return {"status": "great", "reason": "x"}
 
 
-DUMMIES = [f"probe_dummies:{n}" for n in ("Succeeds", "Raises", "Sleeps", "PrintsKey")]
+class HardCrash:
+    block, name, needs_live = "dummy", "hard_crash", False
+
+    def run(self, ctx):
+        sys.stderr.write(f"fatal with {FAKE_KEY}\nsecond line\n")
+        sys.stderr.flush()
+        os._exit(3)
+
+
+DUMMIES = [f"probe_dummies:{n}" for n in ("Succeeds", "Raises", "Sleeps", "PrintsKey", "HardCrash")]
 
 
 class PrintsEnvKey:
