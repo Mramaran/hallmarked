@@ -1,19 +1,21 @@
-"""Command line interface: keygen, check, review, canary, probe, verify, report."""
+"""Command line interface: keygen, check, review, canary, probe, verify, report, mcp serve."""
 from __future__ import annotations
 
 import json
 import re
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
 import typer
 
 from hallmarked.bundle import BundleWriter
-from hallmarked.canary import CANARY_KINDS, run_canary
+from hallmarked.canary import CANARY_KINDS, plan_schedule, run_canary
 from hallmarked.checks import CHECKS_VERSION, check_review
 from hallmarked.github import fetch_pr, parse_target
 from hallmarked.judging import HUMAN_DECISIONS
+from hallmarked.lessons import build as build_lessons, memory_providers as probed_memory_providers
 from hallmarked.canon import canonical_json
 from hallmarked.models import FindingStatus, parse_review
 from hallmarked.orchestrator import Budgets, run_job
@@ -255,6 +257,16 @@ def review(
     preflight_timeout_s: float = typer.Option(
         600, "--preflight-timeout-s", min=1,
         help="Seconds for each worker's `openminion doctor --check-turn` (one paid turn, not counted in budgets)."),
+    lessons_bundles: Optional[Path] = typer.Option(
+        None, "--lessons-bundles",
+        help="Folder of past bundles: each reviewer gets lessons from its model's failed checks in the bundles "
+             "that verify against --public-key (canary, offline and blocked jobs never count). Needs --public-key."),
+    memory_probe: Optional[Path] = typer.Option(
+        None, "--memory-probe",
+        help="A probe bundle (verified against --public-key): providers whose memory probe worked get the lessons "
+             "as an OpenMinion memory block; all others get them in their instructions (the fallback)."),
+    public_key: Optional[Path] = typer.Option(
+        None, "--public-key", help="Pinned public key for --lessons-bundles and --memory-probe."),
 ) -> None:
     """Run reviewer workers on a pinned snapshot, check their reviews, write a signed bundle.
 
@@ -297,6 +309,24 @@ def review(
             raise _die(f"cannot read private key: {e}")
     for warning in check_roster(ros, allow_echo).warnings:  # also recorded in job.json roster_warnings
         typer.echo(f"roster warning: {warning}")
+    if (lessons_bundles is not None or memory_probe is not None) and public_key is None:
+        raise _die("--lessons-bundles and --memory-probe need --public-key")
+    if public_key is not None and lessons_bundles is None and memory_probe is None:
+        raise _die("--public-key only applies to --lessons-bundles and --memory-probe")
+    lessons_text: dict[str, str] = {}
+    memory_providers: frozenset[str] = frozenset()
+    if public_key is not None:
+        try:
+            pinned = load_key(public_key)
+        except (OSError, ValueError) as e:
+            raise _die(f"cannot read public key: {e}")
+        try:
+            if lessons_bundles is not None:
+                lessons_text = {w.id: build_lessons(lessons_bundles, pinned, w.model) for w in ros.workers}
+            if memory_probe is not None:
+                memory_providers = probed_memory_providers(memory_probe, pinned)
+        except (OSError, ValueError) as e:
+            raise _die(f"cannot read lessons or memory probe: {_one_line(str(e))}")
 
     target: dict
     if pr is not None:
@@ -326,7 +356,8 @@ def review(
     try:
         result = run_job(out, snap, ros, rubric, budgets, allow_echo=allow_echo,
                          private_key=private_raw, message_files=messages, target=target,
-                         decide_fn=human_decider() if interactive else None)
+                         decide_fn=human_decider() if interactive else None,
+                         lessons=lessons_text, memory_providers=memory_providers)
     except KeyboardInterrupt:  # Ctrl-C (e.g. at the --interactive prompt): abort, the bundle stays unclosed
         typer.echo(f"interrupted; bundle at {out / 'bundle'} is incomplete", err=True)
         raise typer.Exit(130)
@@ -390,7 +421,17 @@ def _canary_lines(scores: dict, labels: str) -> list[str]:
 def canary(
     kind: str = typer.Option(..., "--kind", help="worker (planted bugs), clean (no bugs) or judge (wrong claims)."),
     roster: Path = typer.Option(..., "--roster", help="Roster YAML file."),
-    out: Path = typer.Option(..., "--out", help="New job folder (must not exist); the bundle is written to OUT/bundle."),
+    out: Optional[Path] = typer.Option(None, "--out", help="New job folder (must not exist); the bundle is written to OUT/bundle."),
+    out_base: Optional[Path] = typer.Option(
+        None, "--out-base", help="Instead of --out: the job folder is OUT_BASE/<kind>-<UTC time> (for scheduled runs)."),
+    schedule: Optional[str] = typer.Option(
+        None, "--schedule",
+        help="CRON (5 fields): print how to run this canary on that schedule and record the route; nothing is "
+             "installed. With a running OpenMinion daemon an `openminion cron create` command is printed, else a "
+             "crontab line. Without --out/--out-base only the line is printed."),
+    openminion_home: Optional[Path] = typer.Option(
+        None, "--openminion-home", help="With --schedule: the OpenMinion home whose daemon is checked "
+                                        "(default: OPENMINION_HOME, as openminion resolves it)."),
     rubric: Path = typer.Option(Path("rubrics/code-review"), "--rubric", help="Rubric folder."),
     key: Optional[Path] = typer.Option(None, "--key", help="Private key file; signs the bundle."),
     allow_echo: bool = typer.Option(False, "--allow-echo", help="Allow the offline echo provider (marks the job offline)."),
@@ -407,14 +448,23 @@ def canary(
     """Run a canary: a known-answer job that scores workers or judges.
 
     Exit codes: 0 the run completed (scores printed and written to canary.json in the bundle),
-    3 blocked, 4 budget exceeded, 2 usage or setup error."""
+    3 blocked, 4 budget exceeded, 2 usage or setup error. With --schedule alone: 0 once the line
+    is printed."""
     if kind not in CANARY_KINDS:
         raise _die(f"--kind must be one of {', '.join(CANARY_KINDS)}")
+    if out is not None and out_base is not None:
+        raise _die("use either --out or --out-base, not both")
+    if out is None and out_base is None and schedule is None:
+        raise _die("give --out (or --out-base, or --schedule CRON to only print the schedule)")
+    if openminion_home is not None and schedule is None:
+        raise _die("--openminion-home only applies to --schedule")
     if (message_file or judge_message_file) and not allow_echo:
         raise _die("--message-file and --judge-message-file need --allow-echo")
     if kind == "judge" and message_file:
         raise _die("--message-file does not apply to the judge canary (the review is canned)")
-    if out.exists():
+    if out_base is not None:
+        out = out_base / f"{kind}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    if out is not None and out.exists():
         raise _die(f"output folder already exists: {out}")
     try:
         ros = load_roster(roster)
@@ -437,11 +487,31 @@ def canary(
         except Exception as e:
             raise _die(f"cannot read private key: {e}")
 
+    planned = None
+    if schedule is not None:
+        base = (out_base or (out.parent if out is not None else Path("canary-runs"))).resolve()
+        argv = [str(Path(sys.executable).parent / "hallmarked"), "canary", "--kind", kind,
+                "--roster", str(roster.resolve()), "--rubric", str(rubric.resolve()), "--out-base", str(base)]
+        argv += ["--key", str(key.resolve())] if key is not None else []
+        argv += ["--allow-echo"] if allow_echo else []
+        try:
+            planned = plan_schedule(schedule, argv, openminion_home.resolve() if openminion_home else None,
+                                    openminion_cli=str(Path(sys.executable).parent / "openminion"),
+                                    log_file=base / "canary-cron.log")
+        except ValueError as e:
+            raise _die(f"--schedule: {e}")
+        typer.echo(f"schedule route: {planned['route']}")
+        typer.echo(f"schedule daemon: {planned['daemon']}")
+        typer.echo(f"schedule command (not run): {planned['command']}")
+        if out is None:
+            raise typer.Exit(0)
+
     budgets = Budgets(max_model_calls=max_model_calls, max_tokens=max_tokens, wall_clock_s=wall_clock_s,
                       worker_timeout_s=worker_timeout_s, preflight_timeout_s=preflight_timeout_s)
-    try:
+    try:  # job.json gets the route, never the printed command (it holds local paths)
         result, scores = run_canary(kind, out, ros, rubric, budgets, allow_echo=allow_echo,
-                                    private_key=private_raw, message_files=messages)
+                                    private_key=private_raw, message_files=messages,
+                                    schedule={k: planned[k] for k in ("cron", "route", "daemon")} if planned else None)
     except Exception as e:  # noqa: BLE001 - report it, never a traceback
         raise _die(f"canary failed: {type(e).__name__}: {_one_line(str(e))}")
     try:
@@ -610,6 +680,32 @@ def report(
                        "embedded key. Those bundles are listed apart from the main rows.")
         for line in format_report(table):
             typer.echo(line)
+
+
+mcp_app = typer.Typer(no_args_is_help=True, add_completion=False)
+app.add_typer(mcp_app, name="mcp")
+
+
+@mcp_app.callback()
+def mcp() -> None:
+    """Hallmarked's own tools over MCP (stdio)."""
+
+
+@mcp_app.command("serve")
+def mcp_serve(
+    home: Optional[Path] = typer.Option(None, "--home", help="Dedicated OpenMinion home for the server "
+                                        "(default ~/.cache/hallmarked/mcp-home); created on first use."),
+) -> None:
+    """Serve two tools over stdio through OpenMinion's `mcp serve`: verify_bundle (offline verify)
+    and request_verified_review (returns the `hallmarked review` command; starts nothing).
+    Published names carry OpenMinion's prefix: openminion.tool.plugin.hallmarked.<tool>."""
+    from hallmarked.mcp_server import default_home, serve
+
+    try:
+        code = serve(home or default_home())
+    except Exception as e:  # noqa: BLE001 - stdout carries the protocol; errors go to stderr
+        raise _die(f"mcp serve failed: {type(e).__name__}: {_one_line(str(e))}")
+    raise typer.Exit(code)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,9 @@
 """Offline verification of an evidence bundle, and deep comparison against the git repository.
 
-Stages run in a fixed order (manifest, ledger, signature, recheck, judging); every stage runs
+Stages run in a fixed order (manifest, ledger, signature, recheck, judging, roles); every stage runs
 even after an earlier failure. The judging stage runs only for bundles whose job.json records a
-judging_version (plan 1 and plan 2 bundles have none). No bundle content can make verify_bundle raise: anything that goes
+judging_version (plan 1 and plan 2 bundles have none); the roles stage only for bundles whose
+job.json records `memory` (plan 4). No bundle content can make verify_bundle raise: anything that goes
 wrong inside a stage becomes a VerifyFailure carrying the exception type and message.
 """
 from __future__ import annotations
@@ -862,6 +863,32 @@ def _stage_probes(ctx: _Ctx) -> None:
             ctx.fail("probes", rel, f"offline job holds a result for non-echo provider {result.provider!r}")
 
 
+# -- stage: roles (only when job.json records "memory", plan 4) -------------
+
+def _stage_roles(ctx: _Ctx) -> None:
+    """For each reviewer in job.json's `memory`, lessons/<id>.txt must exist and hash to the
+    recorded lessons_sha256. Bundles without the key (plans 1-3) are not touched."""
+    job = _read_json(ctx.root, ctx.walk, "job.json")
+    if not isinstance(job, dict) or "memory" not in job:
+        return
+    memory = job["memory"]
+    if not isinstance(memory, dict):
+        ctx.fail("roles", "job.json", "memory is not an object")
+        return
+    for wid in sorted(memory):
+        entry = memory[wid]
+        rel = f"lessons/{wid}.txt"
+        if not isinstance(entry, dict) or not isinstance(entry.get("lessons_sha256"), str):
+            ctx.fail("roles", "job.json", f"memory entry for {_short(wid)} has no lessons_sha256")
+            continue
+        if not is_safe_path(rel) or rel not in ctx.walk.files:
+            ctx.fail("roles", rel, "lessons file recorded in job.json is missing")
+            continue
+        actual = sha256_file(ctx.root / rel)
+        if actual != entry["lessons_sha256"]:
+            ctx.fail("roles", rel, f"sha256 {actual} does not match job.json lessons_sha256 {entry['lessons_sha256']}")
+
+
 # -- public API --------------------------------------------------------------
 
 def verify_bundle(root: Path, public_raw: bytes | None = None,
@@ -874,9 +901,9 @@ def verify_bundle(root: Path, public_raw: bytes | None = None,
     rechecked = 0
     stage_records = {"manifest": "manifest.json", "ledger": "ledger.jsonl",
                      "signature": "manifest.json", "recheck": "job.json", "judging": "judging.json",
-                     "probes": "job.json"}
+                     "probes": "job.json", "roles": "job.json"}
     stages = ("manifest", "ledger", "signature", "probes") if _is_probe_bundle(ctx) else (
-        "manifest", "ledger", "signature", "recheck", "judging")
+        "manifest", "ledger", "signature", "recheck", "judging", "roles")
     for stage in stages:
         try:
             if stage == "manifest":
@@ -889,6 +916,8 @@ def verify_bundle(root: Path, public_raw: bytes | None = None,
                 _stage_probes(ctx)
             elif stage == "recheck":
                 rechecked = _stage_recheck(ctx)
+            elif stage == "roles":
+                _stage_roles(ctx)
             else:
                 _stage_judging(ctx)
         except Exception as e:

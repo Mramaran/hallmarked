@@ -13,6 +13,7 @@ What this repository does today: it checks a review file against a local git rep
 | Judging (two judges, second opinion, human gate, merged final review) | implemented, offline only (echo); not yet run live |
 | Canaries (worker, clean, judge) | implemented, offline only (echo); not yet run live |
 | Reputation report | implemented, offline only (echo); not yet run live |
+| Building-block roles (skills, memory fallback, scheduled canaries, MCP) | implemented, offline only (echo); see [Building blocks](#building-blocks) |
 
 The model-free core is the part that has been exercised end to end: you give it a review (a JSON file) and a git repository, it checks every finding against the code, writes a signed bundle, and `verify` re-checks that bundle offline. It makes no network calls and calls no model.
 
@@ -186,6 +187,15 @@ Without verdict files echo judges return no verdict (their votes show as `failed
 
 Exit codes: 0 when the run completed (`accepted`, `rejected` and also `disputed`: the scores are the result, not the job status), 3 `blocked`, 4 `budget_exceeded`, 2 usage or setup errors. An echo run (`--allow-echo`, with `--message-file`/`--judge-message-file` as for `review`) is marked offline, and the `canary:` line, every score line and the status line end with ` [offline]`. `job.json` records `canary` (the kind) and `canary_plan` (SHAs and planted ranges); canary bundles never count as real jobs in `report`.
 
+### Building blocks
+
+Which OpenMinion block does what in Hallmarked, and what runs when it does not work (recorded, never silent):
+
+- **Skills**: the rubric is ingested and admitted as a skill in every worker home and named in the message; `job.json` records `"blocks": {"skills": "used", ...}`.
+- **Memory**: plan 0 (S5) and the memory probe show a pinned memory block never reaching a turn on 0.1.25, so the spec's fallback runs: `review --lessons-bundles DIR --public-key KEY` gives each reviewer a short lessons text built from its model's failed checks in the bundles under DIR that verify against KEY (canary, offline and blocked bundles never count), appended to its instructions. `job.json` records `"blocks": {"memory": "fallback:lessons_file"}` and `"memory": {worker: {"role", "lessons_sha256"}}`; the text is stored as `lessons/<worker>.txt`. Real memory (`"used"`: the lessons are pinned as a memory block instead) only applies to providers listed as `worked` by a verified, live probe bundle passed with `--memory-probe`.
+- **Tasks**: `hallmarked canary --kind KIND --roster R --schedule "CRON"` prints, and never runs, an `openminion cron create` command when the OpenMinion daemon for the home is running, else a crontab line (route `fallback:crontab`); add `--out` or `--out-base` to also run the canary now, and its `job.json` records `"schedule": {cron, route, daemon}` and `"blocks": {"tasks": route}`. Hallmarked installs no scheduler.
+- **MCP**: `hallmarked mcp serve [--home DIR]` (stdio) publishes exactly two tools, `verify_bundle` and `request_verified_review` (which only returns the `hallmarked review ...` command; it starts nothing). Route: OpenMinion's entry-point tool registrar (`openminion.modules.tool.runtime.plugins`, plugin `hallmarked`) behind OpenMinion's own `mcp serve`, no extra MCP package; clients see them as `openminion.tool.plugin.hallmarked.<tool>`. The registrar is inert in every other OpenMinion runtime (it only publishes with `HALLMARKED_MCP_PUBLISH=1`, which `mcp serve` sets). The MCP probe records this route as `hallmarked_tools`.
+
 ### Other options
 
 - `hallmarked verify BUNDLE --json` prints the full report as JSON.
@@ -216,6 +226,8 @@ job.json                      job id, checks version, rubric and its hash, targe
                               review bundles also: roster, budgets, openminion_version, offline, reduced,
                               roster_warnings, judging_version, judge_skill_sha256, canned_reviews;
                               canary bundles also: canary (the kind) and canary_plan
+                              (plan 4) blocks (skills/memory/tasks roles), memory (per reviewer: role,
+                              lessons_sha256); scheduled canaries also: schedule
 snapshot/meta.json            resolved base and head SHAs, changed line ranges
 snapshot/pr.diff              the diff that was reviewed
 snapshot/tree.txt             file list at head
@@ -242,6 +254,7 @@ decisions/<writer>.attemptN.fI.json  a human decision on disputed finding I
 judging.json                    judging version, judge calls (indexes, errors), votes, outcomes and reasons
 final_review.json, final_review.md  the merged final review (found_by and each worker's claim)
 canary.json                     canary bundles only: the scores
+lessons/<worker>.txt            the lessons text the reviewer got (empty when there were none)
 preflight/<id>.judge.json       the doctor result of a judge home (also for a reviewer used as second opinion)
 ```
 
@@ -264,6 +277,8 @@ For a bundle whose `job.json` records a `judging_version` (every job run by `hal
 So a changed vote, decision, outcome, merged finding, roster verdict, dropped review or status fails at `judging` even when the rest of the bundle was re-signed consistently. An unknown `judging_version` is a failure; bundles without one (the model-free `check` command, older bundles) skip the stage and verify as before.
 
 What is not re-derived, because it records what happened at run time: the budget counters in `result.json` (`model_calls`, `tokens`, `elapsed_s`) and which budget `stopped_by` names (verify checks only that a `budget_exceeded` job names one and a finished job names none), and error texts (each judge call's `error`, each review summary's `error`, `reasons` of a blocked or budget-stopped job). Votes and statuses never depend on them. `preflight/`, `feedback/` and `findings/` are logs covered only by their hashes and the signature. A human decision is taken as recorded: `verify` proves it was applied to a finding that was really disputed, not that a person typed it.
+
+When `job.json` records `memory` (jobs from plan 4 on), a last stage, `roles`, checks that each reviewer's `lessons/<worker>.txt` exists and hashes to its recorded `lessons_sha256`; bundles without the key skip it.
 
 The stated limit: whoever holds the signing key can rewrite a whole bundle, rebuild the chain and sign it again. Pinning the public key tells you who signed, not that the signer was honest. The second anchor is committed git history: commit the bundle (and the public key) and later changes show up as history. `--deep` additionally ties the snapshot to a repository you have on disk.
 

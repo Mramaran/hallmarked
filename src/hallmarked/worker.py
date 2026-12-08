@@ -9,7 +9,10 @@ The spec is JSON written by the orchestrator:
   home_prepared (bool; the orchestrator already prepared the home: the worker only checks its marker),
   role ("reviewer" default | "judge"), message (str; the whole message of a judge), out_name (str|null;
   output file stem, default <worker>.attempt<n>), feedback (str|null), message_file (str|null; offline test hook,
-  its text is the whole message), turn_timeout_s (float|null; passed to agent.run).
+  its text is the whole message), turn_timeout_s (float|null; passed to agent.run),
+  lessons (str|null; reviewer only, see hallmarked.lessons), memory ("fallback:lessons_file" default:
+  the lessons are appended to the instructions | "used": they are pinned as an OpenMinion memory block
+  instead, only for providers a verified probe showed memory reaching turns).
 Judges get no snapshot tools and need no repository.
 Output: <job_dir>/out/<out_name>.json with worker, attempt, reply,
 error, stats, run_id, elapsed_s, openminion_version. Exit 0 when a reply was
@@ -37,6 +40,10 @@ _ERR_TAIL = 1500
 FEEDBACK_MAX = 4000
 _TRUNCATED = "\n[feedback truncated]"
 ROLES = ("reviewer", "judge")
+MEMORY_USED = "used"  # hallmarked.lessons.MEMORY_USED; not imported here so the worker stays light
+LESSONS_SEPARATOR = "\n\n"
+# Plan 0 (S5) pinned into both stores because which one a turn reads is not known; the memory probe does the same.
+MEMORY_STORES = (Path(".openminion") / "memory" / "memory.db", Path(".openminion") / "state" / "brain" / "memory.db")
 JUDGE_RUNTIME = {"memory_enabled": False, "memory_dynamic_retrieval_enabled": False}
 # Used when OpenMinion's setup catalog cannot be imported.
 _FALLBACK_CREDENTIAL_ENV = {
@@ -267,6 +274,9 @@ def agent_arguments(spec: dict) -> dict:
     if role not in ROLES:
         raise WorkerSetupError(f"unknown worker role {role!r}")
     instructions = (_skill_dir(spec) / "SKILL.md").read_text(encoding="utf-8")
+    lessons = spec.get("lessons") or ""
+    if role == "reviewer" and lessons and spec.get("memory") != MEMORY_USED:
+        instructions += LESSONS_SEPARATOR + lessons
     if role == "judge":
         message = spec.get("message_file") and build_message(None, spec["message_file"]) or spec.get("message")
         if not isinstance(message, str) or not message.strip():
@@ -304,6 +314,16 @@ def _require_prepared(home: Path, skill_dir: Path) -> None:
         raise WorkerSetupError(f"home {home.name} is not prepared for this skill (the orchestrator prepares it)")
 
 
+def pin_lessons(home: Path, text: str, log: FindingsLog, provider: str, model: str) -> None:
+    """Pin the lessons as the active_mission memory block in each memory store of `home`."""
+    for store in MEMORY_STORES:
+        out = _json_out(_run_cli(home, log, "memory", "memory blocks pin", provider, model,
+                                 ["memory", "blocks", "--sqlite", str(home / store), "pin", "active_mission", text,
+                                  "--agent-id", "openminion"]), "memory blocks pin")
+        if not out.get("ok"):
+            raise WorkerSetupError("memory blocks pin stored no block")
+
+
 def run_spec(spec: dict, record: dict) -> None:
     job_dir = Path(spec["job_dir"])
     worker, attempt = spec["worker"], int(spec["attempt"])
@@ -319,6 +339,8 @@ def run_spec(spec: dict, record: dict) -> None:
         _require_prepared(home, _skill_dir(spec))
     else:
         prepare_home(home, provider, model, _skill_dir(spec), log=log, role=role)
+    if role == "reviewer" and spec.get("memory") == MEMORY_USED and spec.get("lessons") and attempt == 1:
+        pin_lessons(home, spec["lessons"], log, provider, model)  # once per home; attempt 2 reuses it
     instructions, message = args["instructions"], args["message"]
     turn_timeout = spec.get("turn_timeout_s")
     session_id = f"{job_dir.name}-{worker}"

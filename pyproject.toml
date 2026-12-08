@@ -15,6 +15,11 @@ dependencies = [
 [project.scripts]
 hallmarked = "hallmarked.cli:app"
 
+# OpenMinion's tool-plugin group: `hallmarked mcp serve` publishes Hallmarked's tools through it.
+# The registrar is inert unless HALLMARKED_MCP_PUBLISH=1 (see hallmarked.mcp_server).
+[project.entry-points."openminion.modules.tool.runtime.plugins"]
+hallmarked = "hallmarked.mcp_server"
+
 [dependency-groups]
 dev = ["pytest"]
 

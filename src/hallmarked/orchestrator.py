@@ -30,6 +30,7 @@ from typing import Any, Callable
 from hallmarked.bundle import BundleWriter
 from hallmarked.checks import CHECKS_VERSION, check_review
 from hallmarked.findings import FindingsLog, openminion_version, scrub
+from hallmarked.lessons import MEMORY_FALLBACK, MEMORY_NOT_USED, MEMORY_USED
 from hallmarked.judging import (HUMAN_DECISIONS, JUDGING_VERSION, VERDICT_KEY, JudgeCall,
                                 JudgedFinding, ReviewRecord, apply_human_decision, assign_judges,
                                 call_info, call_votes, pick_second_opinion, plan_first_round,
@@ -181,6 +182,8 @@ class _Job:
         self.message_files = message_files or {}
         self.worker_cmd = worker_cmd
         self.offline = offline
+        self.lessons: dict[str, str] = {}  # reviewer id -> lessons text (memory block or its fallback)
+        self.memory_roles: dict[str, dict] = {}  # reviewer id -> job.json memory entry
         self.rubric = load_rubric(rubric_dir)
         self.log = FindingsLog(job_dir / "findings" / f"{ORCHESTRATOR_LOG}.jsonl")
         self.summaries: list[ReviewSummary] = []
@@ -272,7 +275,9 @@ class _Job:
                 "provider": w.provider, "model": w.model, "repo_dir": str(self.snapshot.repo_dir),
                 "base_sha": self.snapshot.base_sha, "head_sha": self.snapshot.head_sha,
                 "rubric_dir": str(self.rubric_dir), "feedback": feedback, "message_file": message_file,
-                "turn_timeout_s": turn_timeout_for(self.budgets.worker_timeout_s)}
+                "turn_timeout_s": turn_timeout_for(self.budgets.worker_timeout_s),
+                "lessons": self.lessons.get(w.id, ""),
+                "memory": (self.memory_roles.get(w.id) or {}).get("role", MEMORY_FALLBACK)}
         if feedback is not None:
             writer.add_json(f"feedback/{w.id}.attempt{attempt}.json", {"feedback": feedback}, kind="feedback")
         return self._spawn(w, attempt, f"{w.id}.attempt{attempt}", spec)
@@ -569,14 +574,24 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
             worker_cmd: list[str] | None = None, target: dict | None = None,
             decide_fn: Callable[[dict], str | None] | None = None,
             job_extra: dict | None = None, canary_plan: dict | None = None, canned_reviews: dict[str, str] | None = None,
-            before_close: Callable[[BundleWriter, str], None] | None = None) -> JobResult:
+            before_close: Callable[[BundleWriter, str], None] | None = None,
+            lessons: dict[str, str] | None = None, memory_providers: frozenset[str] | None = None,
+            block_roles: dict[str, str] | None = None) -> JobResult:
     """`job_extra` adds keys to job.json (e.g. {"canary": "worker"}); it cannot replace the core keys.
     `canned_reviews` (worker id -> review text for every roster worker) replaces the reviewer
     processes: each text is recorded as that worker's attempt 1 and only the judging phase runs
     (the judge canary). `before_close(writer, status)` runs once the result is written and before
     the bundle is closed. `target` is recorded as job.json's target and must hold no local paths; without it the
     repository's folder name and the snapshot's SHAs are recorded. `decide_fn` is the human gate:
-    called once per disputed finding, "uphold"/"reject" settles it, anything else leaves it disputed."""
+    called once per disputed finding, "uphold"/"reject" settles it, anything else leaves it disputed.
+
+    Building-block roles are recorded in job.json: `blocks` (skills always "used"; memory "used",
+    "fallback:lessons_file", "mixed" or "not_used"; any `block_roles` such as the canary's tasks
+    route) and `memory` (reviewer id -> role and the sha256 of its lessons text, stored in the
+    bundle as lessons/<id>.txt). `lessons` maps reviewer ids to lessons.build text (missing: "").
+    A reviewer uses OpenMinion memory only when its provider is in `memory_providers` (from a
+    verified probe bundle, lessons.memory_providers); otherwise the lessons go into its
+    instructions (the spec's fallback)."""
     job_dir = Path(job_dir).resolve()
     rubric_dir = Path(rubric_dir).resolve()
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -592,6 +607,17 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
         raise ValueError("canned_reviews is only allowed for the judge canary (job_extra canary='judge')")
     if canned_reviews is not None and {w.id for w in roster.workers} != set(canned_reviews):
         raise ValueError("canned_reviews must have exactly one review per roster worker")
+    unknown = sorted(set(lessons or {}) - {w.id for w in roster.workers})
+    if unknown:
+        raise ValueError(f"lessons for workers not in the roster: {', '.join(unknown)}")
+    if set(block_roles or {}) & {"skills", "memory"}:
+        raise ValueError("block_roles may not set the skills or memory role")
+    if canned_reviews is None:  # no reviewer turn runs for canned reviews (judge canary): no memory role
+        job.lessons = {w.id: (lessons or {}).get(w.id, "") for w in roster.workers}
+        job.memory_roles = {w.id: {"role": MEMORY_USED if w.provider in (memory_providers or ()) else MEMORY_FALLBACK,
+                                   "lessons_sha256": hashlib.sha256(job.lessons[w.id].encode("utf-8")).hexdigest()}
+                            for w in roster.workers}
+    memory_used = {r["role"] for r in job.memory_roles.values()}
 
     reasons = list(verdict.reasons)
     if any(w.id == ORCHESTRATOR_LOG for w in roster.workers):
@@ -622,6 +648,10 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
         "judge_skill_sha256": judge_skill_sha,
         "canned_reviews": canned_reviews is not None,
         **({"canary_plan": canary_plan} if canary_plan is not None else {}),
+        "blocks": {**(block_roles or {}), "skills": "used",
+                   "memory": (MEMORY_NOT_USED if not memory_used else
+                              memory_used.pop() if len(memory_used) == 1 else "mixed")},
+        "memory": job.memory_roles,
     }
     if "canary_plan" in extra:
         raise ValueError("job_extra may not set core job.json keys: canary_plan (pass canary_plan=)")
@@ -630,6 +660,8 @@ def run_job(job_dir: Path, snapshot: GitSnapshot, roster: Roster, rubric_dir: Pa
         raise ValueError(f"job_extra may not set core job.json keys: {', '.join(clash)}")
     meta = {**extra, **core}
     writer = BundleWriter(job_dir / "bundle", meta)
+    for wid in sorted(job.lessons):  # before any blocked return: job.json's memory hashes always have their file
+        writer.add_text(f"lessons/{wid}.txt", job.lessons[wid], kind="lessons")
     if reasons:
         return job._finish(writer, "blocked", reasons)
 

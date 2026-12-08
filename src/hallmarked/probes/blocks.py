@@ -503,18 +503,25 @@ class MemoryProbe(BlockProbe):
 
 # -- tasks -------------------------------------------------------------------------------------
 
-def daemon_state(ctx: ProbeContext, block: str = "daemon") -> tuple[str, str]:
-    """('ok' | 'mismatch' | 'unreachable' | 'unknown', detail) for this home's daemon, by GET /v1/health.
-    Never starts anything. 'ok' means a daemon is running with this home's config file."""
+def daemon_state_for_home(home: Path | None) -> tuple[str, str]:
+    """('ok' | 'mismatch' | 'unreachable' | 'unknown', detail) for the daemon of `home` (None: the
+    home OpenMinion itself resolves, OPENMINION_HOME or its default), by GET /v1/health. Never
+    starts anything. 'ok' means a daemon is running with that home's config file."""
     try:
         from openminion.cli.transport.daemon_client import probe_daemon_endpoint, resolve_daemon_endpoint
-        endpoint = resolve_daemon_endpoint(str(ctx.home / ".openminion" / "agents.json"))
-        with ctx.log.call(block, "GET /v1/health", ctx.provider, ctx.model) as rec:
-            state, _ = probe_daemon_endpoint(endpoint)
-            rec["message"] = state
+        endpoint = resolve_daemon_endpoint(str(home / ".openminion" / "agents.json") if home is not None else None)
+        state, _ = probe_daemon_endpoint(endpoint)
         return state, f"{endpoint.host}:{endpoint.port}"
     except Exception as exc:  # noqa: BLE001 - an unknown state is reported, not guessed
         return "unknown", f"{type(exc).__name__}: {_one_line(str(exc))[:120]}"
+
+
+def daemon_state(ctx: ProbeContext, block: str = "daemon") -> tuple[str, str]:
+    """daemon_state_for_home(ctx.home), recorded in the probe's findings log."""
+    with ctx.log.call(block, "GET /v1/health", ctx.provider, ctx.model) as rec:
+        state, where = daemon_state_for_home(ctx.home)
+        rec["message"] = state
+    return state, where
 
 
 class TasksProbe(BlockProbe):
@@ -587,15 +594,14 @@ def find_key(obj: Any, key: str) -> Any:
 
 class McpProbe(BlockProbe):
     """Publishing: built-in read-only tools through `mcp serve` with an explicit include_tools (S6),
-    called from a second home with `mcp add` + `tools run`. Both homes live under ctx.scratch.
-
-    Routes are listed in `routes()`; task 3 adds the route for Hallmarked's own custom tools by
-    appending one method there. The cell's status is the weakest route's status."""
+    and Hallmarked's own two tools through `hallmarked mcp serve` (OpenMinion's entry-point tool
+    registrar), each called from a second home with `mcp add` + `tools run`. All homes live under
+    ctx.scratch. The cell's status is the weakest route's status."""
     block, name, needs_live = "mcp", "publish_and_call", False
     _ORDER = ("worked", "worked_with_workaround", "not_supported", "failed")
 
     def routes(self) -> list[Callable[[ProbeContext, _Budget], McpRoute]]:
-        return [self.route_builtin_tools]
+        return [self.route_builtin_tools, self.route_hallmarked_tools]
 
     def check(self, ctx):
         budget = _Budget(ctx.timeout_s)
@@ -633,7 +639,56 @@ class McpProbe(BlockProbe):
             return McpRoute(route, "failed", "the client could not call the published time tool", details)
         return McpRoute(route, "worked_with_workaround",
                         "S6: built-in read-only tools published with an explicit include_tools and called from a second "
-                        "home; publishing Hallmarked's own custom tools is not covered yet", details)
+                        "home", details)
+
+    def route_hallmarked_tools(self, ctx: ProbeContext, budget: _Budget) -> McpRoute:
+        """`hallmarked mcp serve` must publish exactly verify_bundle and request_verified_review, and
+        a client home must call both: verify_bundle on a folder that is not a bundle answers
+        bundle_ok false; request_verified_review returns a `hallmarked review` command, started false."""
+        from hallmarked import mcp_server
+
+        route = "hallmarked_tools"
+        server, client = ctx.scratch / "mcp-hm-server-home", ctx.scratch / "mcp-hm-client-home"
+        client.mkdir(parents=True, exist_ok=True)
+        name = f"hmtools{_nonce()}"
+        hallmarked_cli = os.path.join(os.path.dirname(openminion_cli()), "hallmarked")
+        details: dict[str, Any] = {"route": mcp_server.ROUTE, "include_tools": list(mcp_server.INCLUDE_TOOLS),
+                                   "server_name": name}
+        _ok_cli(run_cli(ctx, client, self.block, "config init (client home)", ["config", "init"], budget), "config init (client)")
+        _ok_cli(run_cli(ctx, client, self.block, "mcp add (hallmarked mcp serve)", [
+            "mcp", "add", name, "--trusted", "--command", hallmarked_cli, "mcp", "serve", "--home", str(server)], budget),
+                "mcp add")
+        browsed = _ok_cli(run_cli(ctx, client, self.block, "mcp browse", ["mcp", "browse", name], budget),
+                          "mcp browse").json("mcp browse")
+        listed = sorted(str(t.get("remote_name")) for t in browsed.get("tools") or [] if isinstance(t, dict))
+        expected = sorted(mcp_server.published_name(t) for t in mcp_server.TOOL_NAMES)
+        details["tools_listed"] = listed
+        if listed != expected:
+            return McpRoute(route, "failed", f"hallmarked mcp serve listed {len(listed)} tool(s), expected exactly "
+                            f"{', '.join(mcp_server.TOOL_NAMES)}", details)
+
+        def call(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+            flat = mcp_server.published_name(tool).replace(".", "_")
+            res = _ok_cli(run_cli(ctx, client, self.block, f"tools run {tool}", [
+                "tools", "run", f"mcp.{name}.{flat}", "--json", json.dumps(args), "--runtime-source", "inproc"], budget),
+                f"tools run {tool}").json(f"tools run {tool}")
+            structured = find_key(res, "structured_content")  # the client wraps the server's result (0.1.25)
+            data = structured.get("data") if isinstance(structured, dict) else None
+            return data if res.get("ok") and isinstance(data, dict) else {}
+
+        not_a_bundle = ctx.scratch / "not-a-bundle"
+        not_a_bundle.mkdir(parents=True, exist_ok=True)
+        verified = call("verify_bundle", {"bundle": str(not_a_bundle), "allow_unpinned": True})
+        planned = call("request_verified_review", {"pr": "octo/example#1", "roster": "roster.yaml", "out": "jobs/x"})
+        details.update(verify_bundle_ok=verified.get("bundle_ok"), verify_failures=len(verified.get("failures") or []),
+                       review_started=planned.get("started"), review_command=planned.get("command"))
+        if verified.get("bundle_ok") is not False or not verified.get("failures"):
+            return McpRoute(route, "failed", "verify_bundle through MCP did not reject a folder that is not a bundle", details)
+        if planned.get("started") is not False or not str(planned.get("command", "")).startswith("hallmarked review "):
+            return McpRoute(route, "failed", "request_verified_review through MCP did not return a plan", details)
+        return McpRoute(route, "worked_with_workaround",
+                        "Hallmarked's two tools published via the entry-point registrar as plugin.hallmarked.* "
+                        "(listed with the openminion.tool. prefix)", details)
 
 
 # -- delegation --------------------------------------------------------------------------------

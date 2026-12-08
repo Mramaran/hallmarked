@@ -113,8 +113,8 @@ def test_mcp_probe_takes_a_second_route_and_reports_the_weakest(tmp_path):
     assert set(details) == {"builtin", "custom"} and details["builtin"]["x"] == 1
 
 
-def test_mcp_default_route_reason_says_custom_tools_are_not_covered():
-    assert [r.__name__ for r in blocks.McpProbe().routes()] == ["route_builtin_tools"]
+def test_mcp_probe_covers_builtin_and_hallmarked_tools():
+    assert [r.__name__ for r in blocks.McpProbe().routes()] == ["route_builtin_tools", "route_hallmarked_tools"]
 
 
 def test_daemon_probe_not_run_without_daemon_and_never_posts(tmp_path, monkeypatch):
@@ -198,7 +198,11 @@ def test_all_probes_on_echo_give_the_plan0_outcomes_and_the_bundle_verifies(tmp_
     # rough edges are cited, not hidden
     assert "S3/S7" in got["structured_output"]["reason"] and "#1004" in got["structured_output"]["reason"]
     assert "S5" in got["skills"]["reason"] and "S5" in got["memory"]["reason"] and "S5" in got["tasks"]["reason"]
-    assert "S6" in got["mcp"]["reason"] and "custom tools is not covered" in got["mcp"]["reason"]
+    assert "S6" in got["mcp"]["reason"] and "entry-point registrar" in got["mcp"]["reason"]
+    assert "not covered" not in got["mcp"]["reason"]
+    hm = got["mcp"]["details"]["hallmarked_tools"]
+    assert hm["status"] == "worked_with_workaround" and len(hm["tools_listed"]) == 2
+    assert hm["verify_bundle_ok"] is False and hm["review_started"] is False
     assert "S7" in got["delegation"]["reason"] and "#774" in got["delegation"]["reason"]
     assert got["tools"]["reason"] == got["permissions"]["reason"] == "needs a live provider"
     assert "never start a daemon" in got["daemon"]["reason"]
