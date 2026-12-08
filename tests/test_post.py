@@ -442,13 +442,15 @@ def test_default_sender_ok_none_when_callback_approved_once(monkeypatch):
         assert cb(post_mod.POST_TOOL, _args(m), "a") is True
         assert cb(post_mod.POST_TOOL, _args(m), "b") is False  # a repeated write is refused
     _fake_openminion(monkeypatch, behaviour)
-    r = post_mod.send_via_agent("octo/widgets", 7, "text", make_approval_callback("octo/widgets", 7, "text", "yes"), config_path=Path("x.json"))
+    r = post_mod.send_via_agent("octo/widgets", 7, "text", make_approval_callback("octo/widgets", 7, "text", "yes"), config_path=Path("x.json"), home_root=Path("h"), data_root=Path("d"),
+                                  make_runtime=lambda *a: object())
     assert r["ok"] is None and [c["approved"] for c in r["approval_calls"]] == [True, False]
 
 
 def test_default_sender_false_when_callback_never_asked(monkeypatch):
     _fake_openminion(monkeypatch, lambda m, cb: None)
-    r = post_mod.send_via_agent("octo/widgets", 7, "text", make_approval_callback("octo/widgets", 7, "text", "yes"), config_path=Path("x.json"))
+    r = post_mod.send_via_agent("octo/widgets", 7, "text", make_approval_callback("octo/widgets", 7, "text", "yes"), config_path=Path("x.json"), home_root=Path("h"), data_root=Path("d"),
+                                  make_runtime=lambda *a: object())
     assert r["ok"] is False and r["possibly_sent"] is True and r["error"].startswith("UNCONFIRMED")
 
 
@@ -456,7 +458,8 @@ def test_default_sender_false_when_args_changed(monkeypatch):
     def behaviour(m, cb):
         assert cb(post_mod.POST_TOOL, {**_args(m), "body": "other"}, "a") is False
     _fake_openminion(monkeypatch, behaviour)
-    r = post_mod.send_via_agent("octo/widgets", 7, "text", make_approval_callback("octo/widgets", 7, "text", "yes"), config_path=Path("x.json"))
+    r = post_mod.send_via_agent("octo/widgets", 7, "text", make_approval_callback("octo/widgets", 7, "text", "yes"), config_path=Path("x.json"), home_root=Path("h"), data_root=Path("d"),
+                                  make_runtime=lambda *a: object())
     assert r["ok"] is False and r["possibly_sent"] is False
 
 
@@ -552,18 +555,114 @@ def test_cli_controlled_sender_sends_through_controlled_config(cli_env, cli_bund
         monkeypatch.delenv(n, raising=False)
     seen = {}
 
-    def fake(repo, pr, body, cb, *, config_path):
+    def fake(repo, pr, body, cb, *, config_path, home_root, data_root):
         cfg = load_config(str(config_path))
-        seen["mode"], seen["path"] = cfg.action_policy.mode, Path(config_path)
+        seen.update(mode=cfg.action_policy.mode, path=Path(config_path), home=Path(home_root), data=Path(data_root),
+                    home_mode=Path(home_root).stat().st_mode & 0o777)
         return {"ok": True}
 
     monkeypatch.setattr(post_mod, "send_via_agent", fake)
     monkeypatch.setattr(post_mod, "openminion_sender", post_mod.ControlledSender(base_config=_cfg(tmp_path, HOSTILE)))
     res = runner.invoke(app, cli_args(cli_env, cli_bundle.bundle_root, tmp_path), input="yes\n")
     assert res.exit_code == 0, res.output
-    assert seen["mode"] == "ask" and not seen["path"].exists()  # temp config removed afterwards
+    assert seen["mode"] == "ask" and not seen["path"].exists() and not seen["home"].exists()  # removed afterwards
+    assert seen["home_mode"] == 0o700 and seen["data"].parent == seen["home"]
 
 
 def test_controlled_sender_refuses_without_preflight():
     with pytest.raises(RuntimeError):
         post_mod.ControlledSender()("octo/widgets", 7, "b", lambda *a: True)
+
+
+# -- fix round 3: a fresh private home; no stored grant can answer for the user ------------------
+
+def _seed_grant(db: Path):
+    from openminion.modules.policy.models import PolicyGrantInput
+    from openminion.modules.policy.runtime.service import PolicyCtl
+    db.parent.mkdir(parents=True, exist_ok=True)
+    ctl = PolicyCtl.with_sqlite(db)
+    try:
+        ctl.create_grant(PolicyGrantInput(effect="allow", tool="github", method="post_pr_review",
+                                          duration_type="forever"))
+    finally:
+        ctl.close()
+
+
+def _fresh(tmp_path):
+    home = tmp_path / "fresh"
+    data = home / ".openminion"
+    data.mkdir(parents=True)
+    return home, data
+
+
+def test_isolated_home_passes_for_a_controlled_config(tmp_path):
+    home, data = _fresh(tmp_path)
+    cfg = post_mod.controlled_config(data, _cfg(tmp_path, HOSTILE), environ={})
+    db = post_mod.check_isolated_home(cfg, home, data)
+    assert db == (data / "policy" / "policy.db").resolve() or db == data / "policy" / "policy.db"
+
+
+def test_config_with_state_path_outside_fresh_home_is_refused(tmp_path):
+    home, data = _fresh(tmp_path)
+    cfg = data / "agents.json"
+    cfg.write_text(json.dumps({"storage": {"path": str(tmp_path / "elsewhere" / "state.db")}}), encoding="utf-8")
+    with pytest.raises(PostRefused, match="state database"):
+        post_mod.check_isolated_home(cfg, home, data)
+
+
+def test_controlled_config_drops_the_users_storage_path(tmp_path):
+    home, data = _fresh(tmp_path)
+    cfg = post_mod.controlled_config(data, _cfg(tmp_path, {"storage": {"path": str(tmp_path / "x.db")}}), environ={})
+    post_mod.check_isolated_home(cfg, home, data)  # resolves to the default state path inside the home
+
+
+def test_data_root_outside_fresh_home_is_refused(tmp_path):
+    home, _ = _fresh(tmp_path)
+    outside = tmp_path / "userhome" / ".openminion"
+    outside.mkdir(parents=True)
+    cfg = post_mod.controlled_config(outside, _cfg(tmp_path, {}), environ={})
+    with pytest.raises(PostRefused, match="outside the fresh home"):
+        post_mod.check_isolated_home(cfg, home, outside)
+
+
+def test_grant_in_the_policy_store_is_refused(tmp_path):
+    home, data = _fresh(tmp_path)
+    cfg = post_mod.controlled_config(data, _cfg(tmp_path, {}), environ={})
+    _seed_grant(data / "policy" / "policy.db")
+    with pytest.raises(PostRefused, match="grant"):
+        post_mod.check_isolated_home(cfg, home, data)
+
+
+def test_users_allow_grant_is_not_visible_to_the_sender(tmp_path, monkeypatch):
+    from openminion.modules.policy.storage.store import SQLitePolicyStore
+    user = tmp_path / "userhome"
+    _seed_grant(user / ".openminion" / "policy" / "policy.db")
+    # the user's environment and config point at the home that holds the grant
+    monkeypatch.setenv("OPENMINION_HOME", str(user))
+    monkeypatch.setenv("OPENMINION_DATA_ROOT", str(user / ".openminion"))
+    monkeypatch.delenv("OPENMINION_DISABLE_SECURITY_POLICY", raising=False)
+    monkeypatch.delenv("OPENMINION_POLICY_PATH", raising=False)
+    sender = post_mod.ControlledSender(base_config=_cfg(tmp_path, {"storage": {"path": str(user / "s.db")}}))
+    sender.preflight()
+    try:
+        fresh_db = sender._data / "policy" / "policy.db"
+        assert user not in fresh_db.parents and sender._home in fresh_db.parents
+        assert not fresh_db.exists()  # nothing there, so no stored grant can match
+        assert (sender._home.stat().st_mode & 0o777) == 0o700
+    finally:
+        sender.close()
+    store = SQLitePolicyStore(user / ".openminion" / "policy" / "policy.db")
+    assert len(store.list_grants(active_only=True)) == 1  # the user's grant exists, and was never consulted
+    store.close()
+
+
+def test_sender_passes_fresh_roots_to_the_runtime(monkeypatch):
+    seen = {}
+
+    def make(config_path, home, data):
+        seen.update(config=config_path, home=home, data=data)
+        return object()
+    _fake_openminion(monkeypatch, lambda m, cb: None)
+    post_mod.send_via_agent("octo/widgets", 7, "text", make_approval_callback("octo/widgets", 7, "text", "yes"),
+                            config_path=Path("c.json"), home_root=Path("h"), data_root=Path("d"), make_runtime=make)
+    assert seen == {"config": Path("c.json"), "home": Path("h"), "data": Path("d")}

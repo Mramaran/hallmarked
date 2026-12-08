@@ -173,6 +173,7 @@ def controlled_config(out_dir: Path, base_config: Path | None = None,
         payload = json.loads(src.read_text(encoding="utf-8")) if src.is_file() else {}
         if not isinstance(payload, dict):
             raise ValueError("config is not a JSON object")
+        payload.pop("storage", None)  # the fresh home's default state path applies, never the user's database
         payload["action_policy"] = dict(ASK_POLICY, rules=[])
         if isinstance(payload.get("agents"), dict):
             for agent in payload["agents"].values():
@@ -190,10 +191,53 @@ def controlled_config(out_dir: Path, base_config: Path | None = None,
     return out
 
 
+def check_isolated_home(config_file: Path, home: Path, data: Path) -> Path:
+    """Resolves the paths OpenMinion will use for this config exactly as its runtime bootstrap does
+    (ConfigManager.load + resolve_runtime_bootstrap_paths, with home and data roots passed explicitly so
+    OPENMINION_HOME / OPENMINION_DATA_ROOT cannot redirect them), and refuses unless home, data root,
+    config, state database, memory root and the policy store (<data>/policy/policy.db, from
+    build_action_policy_service) all lie inside the fresh `home` and the policy store holds no grants.
+    Returns the policy store path."""
+    from openminion.api.core.infrastructure import resolve_runtime_bootstrap_paths
+    from openminion.base.config.manager import ConfigManager
+    from openminion.modules.policy.storage.store import SQLitePolicyStore
+
+    root = Path(home).resolve()
+    manager = ConfigManager.load(str(config_file), home_root=Path(home), data_root=Path(data))
+    paths = resolve_runtime_bootstrap_paths(manager=manager, base_config=manager.base_config,
+                                            home_root=None, data_root=None, config_path=None)
+    policy_db = Path(paths.data) / "policy" / "policy.db"
+    for label, path in (("home", paths.home), ("data root", paths.data), ("config", paths.config),
+                        ("state database", paths.storage), ("memory root", paths.memory),
+                        ("policy store", policy_db)):
+        if root != Path(path).resolve() and root not in Path(path).resolve().parents:
+            raise PostRefused(f"OpenMinion's {label} would be {path}, outside the fresh home {root}")
+    if policy_db.exists():
+        try:
+            store = SQLitePolicyStore(policy_db)
+            try:
+                grants = store.list_grants(active_only=False)
+            finally:
+                store.close()
+        except Exception as e:  # noqa: BLE001
+            raise PostRefused(f"cannot read the policy store {policy_db}: {type(e).__name__}") from e
+        if grants:
+            raise PostRefused(f"the policy store {policy_db} holds {len(grants)} grant(s); refusing")
+    return policy_db
+
+
+def _default_runtime(config_path: Path, home_root: Path, data_root: Path) -> Any:
+    from openminion.api.runtime import APIRuntime  # lazy: importing openminion is slow
+
+    return APIRuntime.from_config_path(str(config_path), home_root=home_root, data_root=data_root,
+                                       logging_mode="interactive")
+
+
 def send_via_agent(repo: str, pr: int, body: str, approval_callback: ApprovalCallback, *,
-                   config_path: Path) -> dict:
-    """OpenMinion's `github.post_pr_review` through an Agent built on `config_path` (a controlled
-    config) with a fresh session id (no stored per-session policy override). The model is only told
+                   config_path: Path, home_root: Path, data_root: Path,
+                   make_runtime: Callable[[Path, Path, Path], Any] = _default_runtime) -> dict:
+    """OpenMinion's `github.post_pr_review` through an Agent on a runtime built from `config_path` (a
+    controlled config) with explicit, fresh home and data roots, and a fresh session id (no stored per-session policy override). The model is only told
     to make that one call; the callback refuses other arguments and any second call. Agent.run does
     not expose the tool result, so a run whose callback approved reports ok None (unconfirmed). If the
     callback never approved, ok is False; if it was never even asked, `possibly_sent` is True."""
@@ -207,16 +251,19 @@ def send_via_agent(repo: str, pr: int, body: str, approval_callback: ApprovalCal
         calls.append({"tool": tool_name, "approved": approved})
         return approved
 
-    agent = Agent(instructions=f"Call the tool {POST_TOOL} exactly once with the arguments you are given. "
-                                "Do not change them and do not call any other tool.",
-                  tools=[POST_TOOL], forced_tools=[POST_TOOL], config_path=str(config_path),
-                  session_id=f"hallmarked-post-{uuid.uuid4().hex}")
+    runtime = make_runtime(config_path, home_root, data_root)
     try:
+        agent = Agent(instructions=f"Call the tool {POST_TOOL} exactly once with the arguments you are given. "
+                                    "Do not change them and do not call any other tool.",
+                      tools=[POST_TOOL], forced_tools=[POST_TOOL], runtime=runtime,
+                      session_id=f"hallmarked-post-{uuid.uuid4().hex}")
         message = json.dumps({"owner": owner, "repo": name, "number": pr, "event": "COMMENT", "body": body})
         res = agent.run(message, approval_callback=recording)
         reply = res.text if isinstance(res.text, str) else str(res.text)
     finally:
-        agent.close()
+        close = getattr(runtime, "close", None)  # the Agent does not own a runtime it was given
+        if callable(close):
+            close()
     out: dict[str, Any] = {"approval_calls": calls, "reply": scrub(reply)[:2000]}
     if any(c["approved"] for c in calls):
         return {**out, "ok": None}
@@ -228,33 +275,45 @@ def send_via_agent(repo: str, pr: int, body: str, approval_callback: ApprovalCal
 
 
 class ControlledSender:
-    """The default sender. `preflight()` (called by run_post before anything is shown) builds a
-    controlled OpenMinion config in a private temp folder and refuses if it cannot establish that
-    OpenMinion asks; `close()` removes the folder."""
+    """The default sender. `preflight()` (called by run_post before anything is shown) makes a fresh
+    private OpenMinion home (mkdtemp, mode 0700) holding only a controlled copy of the user's config,
+    refuses if it cannot establish that OpenMinion asks, if any OpenMinion path would lie outside that
+    home, or if its policy store holds a grant; `close()` removes the home. The GitHub token and the
+    provider credentials stay in the environment; nothing of them is written."""
 
     def __init__(self, base_config: Path | None = None, environ: dict[str, str] | None = None):
         self._base, self._environ = base_config, environ
-        self._dir: Path | None = None
+        self._home: Path | None = None
+        self._data: Path | None = None
         self._config: Path | None = None
 
     def preflight(self) -> None:
         self.close()
-        self._dir = Path(tempfile.mkdtemp(prefix="hallmarked-post-"))
+        self._home = Path(tempfile.mkdtemp(prefix="hallmarked-post-"))
         try:
-            self._config = controlled_config(self._dir, self._base, self._environ)
-        except BaseException:
+            self._data = self._home / ".openminion"
+            self._data.mkdir(mode=0o700)
+            self._config = controlled_config(self._data, self._base, self._environ)
+            check_isolated_home(self._config, self._home, self._data)
+        except PostRefused:
             self.close()
+            raise
+        except BaseException as e:
+            self.close()
+            if isinstance(e, Exception):
+                raise PostRefused(f"cannot establish OpenMinion's isolated home: {type(e).__name__}: {e}") from e
             raise
 
     def close(self) -> None:
-        if self._dir is not None:
-            shutil.rmtree(self._dir, ignore_errors=True)
-        self._dir = self._config = None
+        if self._home is not None:
+            shutil.rmtree(self._home, ignore_errors=True)
+        self._home = self._data = self._config = None
 
     def __call__(self, repo: str, pr: int, body: str, approval_callback: ApprovalCallback) -> dict:
-        if self._config is None:
+        if self._config is None or self._home is None or self._data is None:
             raise RuntimeError("preflight() must succeed before sending")
-        return send_via_agent(repo, pr, body, approval_callback, config_path=self._config)
+        return send_via_agent(repo, pr, body, approval_callback, config_path=self._config,
+                              home_root=self._home, data_root=self._data)
 
 
 openminion_sender: PrReviewSender = ControlledSender()
