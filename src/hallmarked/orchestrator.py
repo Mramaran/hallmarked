@@ -634,7 +634,8 @@ def run_job(job_dir: Path, snapshot: GitSnapshot | TriageSnapshot, roster: Roste
         raise ValueError("block_roles may not set the skills or memory role")
     if canned_reviews is None:  # no reviewer turn runs for canned reviews (judge canary): no memory role
         job.lessons = {w.id: (lessons or {}).get(w.id, "") for w in roster.workers}
-        job.memory_roles = {w.id: {"role": MEMORY_USED if w.provider in (memory_providers or ()) else MEMORY_FALLBACK,
+        job.memory_roles = {w.id: {"role": (MEMORY_USED if w.provider in (memory_providers or ()) and job.lessons[w.id]
+                                            else MEMORY_FALLBACK),  # pin_lessons is skipped for empty lessons
                                    "lessons_sha256": hashlib.sha256(job.lessons[w.id].encode("utf-8")).hexdigest()}
                             for w in roster.workers}
     memory_used = {r["role"] for r in job.memory_roles.values()}

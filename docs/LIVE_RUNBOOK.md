@@ -58,7 +58,7 @@ provider, Hallmarked does not list them. Unknown: whether the Cortensor Portal n
 Write a live roster (the file holds no secrets, so it may be committed). Replace every `<...>`: a roster
 needs at least two workers on two different models and providers, and two judges per worker whose models
 differ from the worker's and from each other on different providers, plus a further model that can give
-second opinions (README, "Judging"):
+second opinions (README, "Judging"; `j3` below, a model that is none of the pair's or the worker's):
 
 ```bash
 cat > rosters/live.yaml <<'YAML'
@@ -68,6 +68,7 @@ workers:
 judges:
   - {id: j1, provider: <provider-id-C>, model: <model-id-C>}
   - {id: j2, provider: <provider-id-D>, model: <model-id-D>}
+  - {id: j3, provider: <provider-id-E>, model: <model-id-E>}
 YAML
 ```
 
@@ -212,6 +213,10 @@ accepted, verified, non-offline, non-canary code-review bundle, and only after y
 needs a GitHub token that OpenMinion's `github.post_pr_review` can read; OpenMinion's default variable
 is `GITHUB_TOKEN` (`openminion-src/src/openminion/tools/github/constants.py:5`), which Hallmarked
 has not verified for the post path. `post` refuses to run if an OpenMinion confirmation-override variable is set.
+
+`post` builds its OpenMinion Agent from your default OpenMinion config, so that config needs a
+configured provider; sending the review costs one paid model turn. Without one it fails safely with
+"NOT posted" and nothing reaches GitHub.
 
 ```bash
 uv run hallmarked post evidence/review-pr<N> --post-repo OWNER/REPO --pr <N> \

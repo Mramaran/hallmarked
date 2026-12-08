@@ -188,10 +188,21 @@ def test_lessons_file_is_checked_against_job_json_only_when_recorded(tmp_path, m
 def test_memory_is_used_only_for_providers_a_probe_showed(tmp_path, make_repo, monkeypatch):
     _stub_processes(monkeypatch)
     priv, pub = generate_keypair()
-    res = run_live(tmp_path, make_repo, priv, lessons={"w1": "x"}, memory_providers=frozenset({"prov-b"}))
+    res = run_live(tmp_path, make_repo, priv, lessons={"w1": "x", "w2": "y"}, memory_providers=frozenset({"prov-b"}))
     job = json.loads((res.bundle_root / "job.json").read_text())
     assert job["blocks"]["memory"] == "mixed"
     assert job["memory"]["w1"]["role"] == "fallback:lessons_file" and job["memory"]["w2"]["role"] == "used"
+    assert verify_bundle(res.bundle_root, pub).ok
+
+
+def test_memory_is_not_used_when_a_memory_provider_has_no_lessons(tmp_path, make_repo, monkeypatch):
+    """pin_lessons is skipped for empty lessons, so the role must not say `used` (final review M5)."""
+    _stub_processes(monkeypatch)
+    priv, pub = generate_keypair()
+    res = run_live(tmp_path, make_repo, priv, lessons={"w1": "x"}, memory_providers=frozenset({"prov-a", "prov-b"}))
+    job = json.loads((res.bundle_root / "job.json").read_text())
+    assert job["memory"]["w1"]["role"] == "used"
+    assert job["memory"]["w2"]["role"] == "fallback:lessons_file"
     assert verify_bundle(res.bundle_root, pub).ok
 
 

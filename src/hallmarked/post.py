@@ -474,6 +474,10 @@ def _run_post(bundle: Path, post_repo: str, pr: int, public_raw: bytes, private_
     if public_from_private(private_raw) != public_raw:
         raise PostRefused("--key does not belong to --public-key; the post record would not verify")
     bundle = Path(bundle)
+    posts_root, bundle_root = Path(posts_dir).resolve(), bundle.resolve()
+    if posts_root == bundle_root or bundle_root in posts_root.parents:
+        raise PostRefused(f"--posts-dir {posts_dir} is inside the source bundle; the original bundle is never "
+                          "modified, choose a folder outside it")
     report = verifier(bundle, public_raw)
     ok, detail = _verify_line(report)
     if not ok:

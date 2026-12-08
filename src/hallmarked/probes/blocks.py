@@ -212,11 +212,11 @@ class StructuredOutputProbe(BlockProbe):
             lres = _agent_turn(ctx, self.block, "Agent.run output_type=list",
                                f"Reply with exactly this JSON and nothing else: {listing}",
                                output_type=list[Verdict])
-        except Exception as exc:  # noqa: BLE001 - the outcome is the finding
+        except Exception as exc:  # noqa: BLE001 - any error here is a failed turn, not the #1004 symptom
+            # S3/S7: #1004 returns characters silently, with no exception; an exception is a timeout,
+            # provider or auth error and says nothing about list[...] support.
             details["list_case"] = f"raised {type(exc).__name__}: {_one_line(str(exc))[:160]}"
-            return ("worked_with_workaround",
-                    "pydantic model works; output_type=list[...] raised (S3/S7, #1004): use a model and parse result.text yourself",
-                    details)
+            return "failed", f"output_type=list[...] turn raised {type(exc).__name__}: {_one_line(str(exc))[:160]}", details
         out = lres.output
         details["list_case_type"] = type(out).__name__
         details["list_case_length"] = len(out) if hasattr(out, "__len__") else None
@@ -309,7 +309,9 @@ class PermissionsProbe(BlockProbe):
         details["write_file_exists"] = target.exists()
         details["approval_requests"] = list(asked)
         if target.exists():
-            return "failed", "the write tool ran although approval_callback refused it", details
+            if "hallmarked_probe_write" in asked:
+                return "failed", "the write tool ran although approval_callback refused it", details
+            return "failed", "the write tool ran and approval_callback was never asked about it", details
         if "hallmarked_probe_write" not in asked:
             return "failed", "no approval was requested for the write tool (it did not run, but it was not refused through the callback)", details
         if not details["read_marker_in_reply"]:

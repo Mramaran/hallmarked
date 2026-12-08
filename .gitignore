@@ -2,3 +2,5 @@ keys/*.key
 .venv/
 __pycache__/
 .pytest_cache/
+jobs/
+canary-runs/

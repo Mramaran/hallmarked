@@ -87,6 +87,8 @@ def clean_env(home: Path, provider: str | None) -> dict[str, str]:
     for name in set(creds.values()):
         if name != keep:
             env.pop(name, None)
+    from hallmarked.mcp_server import PUBLISH_ENV
+    env.pop(PUBLISH_ENV, None)  # plugin.hallmarked.* registers only through serve_env
     env["OPENMINION_HOME"] = str(home)
     return env
 

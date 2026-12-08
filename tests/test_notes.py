@@ -373,3 +373,47 @@ def test_triage_job_counts_as_a_real_job_under_its_own_rubric(tmp_path, scan_roo
     assert rid in n.row_ids and n.excluded == ()
     line = next(ln for ln in n.learned.splitlines() if f"row:{rid}`" in ln)
     assert "50.0%" in line and "`triage-job`" in line  # fabricated share 1 of 2 items
+
+
+# -- final-review wave: block-level roles from canary jobs ------------------------------------
+
+def _with_live_canary(monkeypatch, scan_root, route):
+    """A scan whose canary_facts holds one live canary job.json (blocks.tasks = route). The notes
+    scanner only reads job.json for roles, so the bundle itself is a directory with that file."""
+    import hallmarked.notes as notes_mod
+    from hallmarked.reputation import BundleFacts
+    d = scan_root / "canary1"
+    d.mkdir()
+    (d / "job.json").write_text(json.dumps({"blocks": {"skills": "used", "memory": "fallback:lessons_file",
+                                                       "tasks": route}}))
+    real = notes_mod.scan
+
+    def fake_scan(root, public_raw):
+        sc = real(root, public_raw)
+        sc.canary_facts.append(BundleFacts(path="canary1", counted=False, skip_reason="canary"))
+        return sc
+
+    monkeypatch.setattr(notes_mod, "scan", fake_scan)
+
+
+def test_canary_block_roles_are_listed_and_overlay_every_provider_cell(judged_live, scan_root, monkeypatch):
+    _, pub, priv = judged_live
+    probe_bundle(scan_root, priv, "pb", [live("tasks", "schedule", provider="prov-a"),
+                                         live("tasks", "schedule", provider="prov-b")])
+    _with_live_canary(monkeypatch, scan_root, "fallback:crontab")
+    n = notes_for(scan_root, pub)
+    matrix = n.building_blocks.split("## Matrix")[1].split("## Roles in real jobs")[0]
+    assert matrix.count("**fallback:crontab** (probe: worked)") == 2
+    canary_sec = n.building_blocks.split("## Roles in canary jobs")[1].split("\n## ")[0]
+    assert "fallback:crontab" in canary_sec and "`canary1`" in canary_sec
+    assert row_id("canary_role", "tasks", "-", "fallback:crontab") in n.row_ids
+    again = notes_for(scan_root, pub)
+    assert again.building_blocks == n.building_blocks and again.learned == n.learned
+
+
+def test_openminion_cron_route_does_not_overlay(judged_live, scan_root, monkeypatch):
+    _, pub, priv = judged_live
+    probe_bundle(scan_root, priv, "pb", [live("tasks", "schedule", provider="prov-a")])
+    _with_live_canary(monkeypatch, scan_root, "openminion_cron")
+    matrix = notes_for(scan_root, pub).building_blocks.split("## Matrix")[1].split("## Roles in real jobs")[0]
+    assert "**worked**" in matrix and "fallback" not in matrix

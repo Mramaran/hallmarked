@@ -475,3 +475,74 @@ def test_review_prints_roster_warnings(tmp_path, make_repo, monkeypatch):
                                        "--out", str(tmp_path / "job"), "--allow-echo"])
     assert ("roster warning: no eligible second opinion for worker w1; splits go to the human gate"
             in res.output), res.output
+
+
+# ===== Final-review fix wave for plan 4 =====================================================
+
+def _p4_ctx(tmp_path, provider="echo"):
+    from hallmarked.findings import FindingsLog
+    from hallmarked.probes.base import ProbeContext
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    (tmp_path / "work").mkdir(exist_ok=True)
+    return ProbeContext(home=home, provider=provider, model=provider, log=FindingsLog(tmp_path / "f.jsonl"),
+                        timeout_s=60, scratch=tmp_path / "work")
+
+
+def test_p4_i1_list_output_type_exception_is_failed_not_a_workaround(tmp_path, monkeypatch):
+    from hallmarked.probes import blocks
+
+    class R:
+        run_id, text, session_id, stats = "r1", '{"decision": "ok"}', "s", None
+
+        def __init__(self, output):
+            self.output = output
+
+    def fake_turn(ctx, block, op, message, **kw):
+        ot = kw.get("output_type")
+        if getattr(ot, "__origin__", None) is list:
+            raise TimeoutError("provider 503\nsecret-ish detail")
+        return R(ot(decision="ok"))
+
+    monkeypatch.setattr(blocks, "_agent_turn", fake_turn)
+    r = blocks.StructuredOutputProbe().run(_p4_ctx(tmp_path))
+    assert r.status == "failed"
+    assert "#1004" not in r.reason and "TimeoutError" in r.reason and "\n" not in r.reason
+
+
+def test_p4_i2_clean_env_strips_the_mcp_publish_switch(tmp_path, monkeypatch):
+    from hallmarked.mcp_server import PUBLISH_ENV
+    monkeypatch.setenv(PUBLISH_ENV, "1")
+    assert PUBLISH_ENV not in worker_mod.clean_env(tmp_path, "echo")
+
+
+def test_p4_m4_permissions_reason_distinguishes_never_asked(tmp_path, monkeypatch):
+    import openminion
+    from hallmarked.probes import blocks
+
+    class Res:
+        text, run_id = "done", "r"
+
+    class FakeAgent:
+        """Runs every forced tool without ever calling the approval callback."""
+        def __init__(self, session_id, tools, instructions, forced_tools):
+            self.tools, self.forced = tools, forced_tools
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def run(self, message, approval_callback=None):
+            for t in self.tools:
+                if getattr(t, "__name__", "") == self.forced[0]:
+                    t(message)
+            return Res()
+
+    monkeypatch.setattr(openminion, "Agent", FakeAgent)
+    monkeypatch.setattr(blocks, "_nonce", lambda: "n")
+    r = blocks.PermissionsProbe().run(_p4_ctx(tmp_path, provider="openai"))
+    assert r.status == "failed"
+    assert "never asked" in r.reason or "without" in r.reason
+    assert "although approval_callback refused" not in r.reason

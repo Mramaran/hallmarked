@@ -207,6 +207,19 @@ def _job_roles(root: Path, facts: list[BundleFacts]) -> dict[tuple[str, str, str
     return roles
 
 
+def _canary_roles(root: Path, facts: list[BundleFacts]) -> dict[tuple[str, str, str], set[str]]:
+    """(block, "-", role) -> canary bundle paths: the block-level roles a canary job recorded in its
+    job.json (the tasks route). `skills` and `memory` are left out: a canary's own lessons handling
+    says nothing about a provider's memory block."""
+    roles: dict[tuple[str, str, str], set[str]] = {}
+    for f in facts:
+        job = _read(root / f.path if f.path != "." else root, "job.json")
+        for block, role in sorted((job.get("blocks") or {}).items()):
+            if isinstance(role, str) and block not in ("skills", "memory"):
+                roles.setdefault((block, "-", role), set()).add(f.path)
+    return roles
+
+
 def _latest_per_cell(bundles: list[ProbeBundle]) -> tuple[
         dict[str, dict[tuple[str, str], tuple[ProbeBundle, ProbeResult]]], list[Excluded]]:
     """The newest live result for each (provider, block, probe), so a partial `--only` run never hides
@@ -253,7 +266,7 @@ def _cell_text(r: ProbeResult, bundle: str, rid: str, overlay: str | None) -> st
 
 
 def _fallback_overlay(roles: dict[tuple[str, str, str], set[str]], block: str, provider: str) -> str | None:
-    mine = {role for (b, p, role) in roles if b == block and p == provider}
+    mine = {role for (b, p, role) in roles if b == block and p in (provider, "-")}  # "-": block-level role
     if "used" in mine or not mine:
         return None
     fallbacks = sorted(r for r in mine if r.startswith("fallback"))
@@ -286,6 +299,9 @@ def build_notes(root: Path, public_raw: bytes) -> Notes:
     sc = scan(root, public_raw)
     rows = _Rows()
     roles = _job_roles(root, sc.job_facts)
+    canary_roles = _canary_roles(root, sc.canary_facts)
+    overlay_roles = {k: v | canary_roles.get(k, set()) for k, v in roles.items()}
+    overlay_roles.update({k: v for k, v in canary_roles.items() if k not in overlay_roles})
     live, superseded = _latest_per_cell(sc.probe_bundles)
     sc.excluded = sorted([*sc.excluded, *superseded], key=lambda e: (e.path, e.reason))
     providers = sorted(live)
@@ -322,7 +338,7 @@ def build_notes(root: Path, public_raw: bytes) -> Notes:
                     continue
                 bundle, r = got
                 rid = rows.add(row_id("probe", block, name, p))
-                row.append(_cell_text(r, bundle.path, rid, _fallback_overlay(roles, block, p)))
+                row.append(_cell_text(r, bundle.path, rid, _fallback_overlay(overlay_roles, block, p)))
             body.append(row)
         b += [""] + _table(header, body)
     else:
@@ -335,6 +351,16 @@ def build_notes(root: Path, public_raw: bytes) -> Notes:
         b += [""] + _table(["Row", "Block", "Provider", "Role", "Bundles"],
                            [[f"`row:{rows.add(row_id('role', blk, prov, role))}`", blk, prov, role, _raw(_paths(paths))]
                             for (blk, prov, role), paths in sorted(roles.items())])
+    else:
+        b += ["", "None."]
+
+    b += ["", "## Roles in canary jobs", "",
+          "Block-level roles recorded by live canary jobs (for example the route a scheduled canary took). "
+          "A `fallback:` role here is also shown on that block's matrix cells."]
+    if canary_roles:
+        b += [""] + _table(["Row", "Block", "Role", "Bundles"],
+                           [[f"`row:{rows.add(row_id('canary_role', blk, prov, role))}`", blk, role, _raw(_paths(paths))]
+                            for (blk, prov, role), paths in sorted(canary_roles.items())])
     else:
         b += ["", "None."]
 

@@ -379,6 +379,21 @@ def test_cli_other_repo_exit_2(cli_env, cli_bundle, tmp_path, monkeypatch, fake_
     assert res.exit_code == 2 and fake_sender.calls == []
 
 
+@pytest.mark.parametrize("sub", ["posts", ""])
+def test_cli_posts_dir_inside_the_source_bundle_is_refused_before_any_prompt(
+        cli_env, cli_bundle, tmp_path, monkeypatch, fake_sender, sub):
+    monkeypatch.setattr(cli_mod, "_has_terminal", lambda: True)
+    bundle = cli_bundle.bundle_root
+    before = sorted(p.relative_to(bundle).as_posix() for p in bundle.rglob("*"))
+    args = cli_args(cli_env, bundle, tmp_path)
+    args[args.index("--posts-dir") + 1] = str(bundle / sub) if sub else str(bundle)
+    res = runner.invoke(app, args, input="yes\n")
+    assert res.exit_code == 2, res.output
+    assert "inside the source bundle" in res.output and "type yes" not in res.output
+    assert fake_sender.calls == []
+    assert sorted(p.relative_to(bundle).as_posix() for p in bundle.rglob("*")) == before
+
+
 # -- fix round 1: callback against OpenMinion's own argument normalisation --------------------
 
 def test_body_has_no_surrounding_whitespace(make_bundle, keys, tmp_path):
