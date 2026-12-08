@@ -1,4 +1,4 @@
-"""Command line interface: keygen, check, review, canary, verify, report."""
+"""Command line interface: keygen, check, review, canary, probe, verify, report."""
 from __future__ import annotations
 
 import json
@@ -22,6 +22,7 @@ from hallmarked.roster import check_roster, load_roster
 from hallmarked.rubric import load_rubric, rubric_hash
 from hallmarked.signing import load_key, sign, write_keypair
 from hallmarked.snapshot import GitSnapshot
+from hallmarked.worker import prepare_home
 from hallmarked.verify import verify_bundle, verify_deep
 
 app = typer.Typer(
@@ -455,6 +456,92 @@ def canary(
     typer.echo(f"bundle: {result.bundle_root}")
     typer.echo(f"root hash: {result.root_hash}")
     raise typer.Exit(_CANARY_EXIT[result.status])
+
+
+_PROBE_STATUS_ORDER = ("worked", "worked_with_workaround", "failed", "not_supported", "not_run")
+
+
+@app.command()
+def probe(
+    roster: Path = typer.Option(..., "--roster", help="Roster YAML file; one home is prepared per provider."),
+    out: Path = typer.Option(..., "--out", help="New job folder (must not exist); the bundle is written to OUT/bundle."),
+    key: Optional[Path] = typer.Option(None, "--key", help="Private key file; signs the bundle."),
+    allow_echo: bool = typer.Option(False, "--allow-echo", help="Allow the offline echo provider (results are labelled offline)."),
+    only: Optional[str] = typer.Option(None, "--only", help="Run only these blocks: BLOCK[,BLOCK]."),
+    timeout_s: int = typer.Option(120, "--timeout-s", min=1, help="Seconds before one probe is killed (recorded as failed: timeout)."),
+    rubric: Path = typer.Option(Path("rubrics/code-review"), "--rubric",
+                                help="Rubric folder whose SKILL.md is installed in each probe home."),
+) -> None:
+    """Run the per-block probes against each roster provider and write a signed probe bundle.
+
+    The first roster entry (workers, then judges) of each provider sets the model its home uses.
+    Probes that need a live provider are recorded not_run for echo. Exit codes: 0 the bundle was
+    written (probe failures are results, not errors), 2 usage or setup error."""
+    import hallmarked.probes as probes_pkg
+    from hallmarked.probes.base import load_probe, run_probes
+
+    if out.exists():
+        raise _die(f"output folder already exists: {out}")
+    try:
+        ros = load_roster(roster)
+    except Exception as e:
+        raise _die(f"cannot load roster {roster}: {_one_line(str(e))}")
+    models: dict[str, str] = {}
+    for spec in [*ros.workers, *ros.judges]:
+        models.setdefault(spec.provider, spec.model)
+    if "echo" in models and not allow_echo:
+        raise _die("provider 'echo' is only allowed with --allow-echo")
+    try:
+        load_rubric(rubric)
+    except Exception as e:
+        raise _die(f"cannot load rubric {rubric}: {_one_line(str(e))}")
+    private_raw = None
+    if key is not None:
+        try:
+            private_raw = load_key(key)
+            sign(private_raw, b"hallmarked key check")
+        except Exception as e:
+            raise _die(f"cannot read private key: {e}")
+    paths = list(probes_pkg.PROBE_PATHS)
+    try:
+        loaded = [(p, load_probe(p)) for p in paths]
+    except Exception as e:
+        raise _die(f"cannot load probes: {type(e).__name__}: {_one_line(str(e))}")
+    if only is not None:
+        wanted = [b.strip() for b in only.split(",") if b.strip()]
+        known = {pr.block for _, pr in loaded}
+        unknown = [b for b in wanted if b not in known]
+        if not wanted or unknown:
+            raise _die(f"--only names no known block: {', '.join(unknown) or only!r} "
+                       f"(known: {', '.join(sorted(known)) or 'none registered'})")
+        paths = [p for p, pr in loaded if pr.block in wanted]
+    if not paths:
+        raise _die("no probes are registered")
+
+    homes: dict[str, Path] = {}
+    setup_errors: dict[str, str] = {}
+    for provider, model in sorted(models.items()):
+        home = out / "homes" / provider
+        try:
+            prepare_home(home, provider, model, rubric)
+            homes[provider] = home
+        except Exception as e:  # noqa: BLE001 - its probes are recorded not_run with this reason
+            setup_errors[provider] = f"prepare_home failed: {type(e).__name__}: {_one_line(str(e))}"
+    try:
+        bundle = run_probes(paths, homes, out, private_raw, allow_echo=allow_echo, timeout_s=timeout_s,
+                            models=models, setup_errors=setup_errors)
+    except Exception as e:  # noqa: BLE001 - report it, never a traceback
+        raise _die(f"probe run failed: {type(e).__name__}: {_one_line(str(e))}")
+    counts: dict[str, int] = {}
+    for f in sorted((bundle / "probes").glob("*.json")):
+        r = json.loads(f.read_text(encoding="utf-8"))
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+        label = " [offline]" if r.get("offline") else ""
+        line = f"{r['block']}.{r['name']} {r['provider']} {r['status']}{label}"
+        typer.echo(line + (f"  ({_one_line(r['reason'])})" if r.get("reason") else ""))
+    typer.echo("summary: " + ", ".join(f"{counts.get(s, 0)} {s}" for s in _PROBE_STATUS_ORDER))
+    typer.echo(f"bundle: {bundle}")
+    raise typer.Exit(0)
 
 
 @app.command()

@@ -822,6 +822,46 @@ class _Judging:
                 self.fail("result.json", f"{key} recorded {_short(result.get(key))}, re-derived {_short(value)}")
 
 
+# -- stage: probes (job.json kind == "probe") --------------------------------
+
+def _is_probe_bundle(ctx: _Ctx) -> bool:
+    try:
+        job = _read_json(ctx.root, ctx.walk, "job.json")
+    except Exception:
+        return False  # the usual stages report the unreadable job
+    return isinstance(job, dict) and job.get("kind") == "probe"
+
+
+def _stage_probes(ctx: _Ctx) -> None:
+    """A probe bundle holds probes/<block>.<name>.<provider>.json files, each a valid ProbeResult
+    whose identity matches its file name, whose status is allowed, and which never claims a
+    non-echo provider while offline (nor an echo provider without the offline flag)."""
+    from hallmarked.probes.base import PROBE_FILE_RE, ProbeResult  # probes.base imports bundle, not verify
+
+    job = _read_json(ctx.root, ctx.walk, "job.json")
+    if not isinstance(job, dict):
+        return
+    paths = sorted(r for r in ctx.walk.files if r.startswith("probes/"))
+    if not paths:
+        ctx.fail("probes", "probes/", "probe bundle has no probe results")
+    for rel in paths:
+        m = PROBE_FILE_RE.fullmatch(rel)
+        if m is None:
+            ctx.fail("probes", rel, "not a probes/<block>.<name>.<provider>.json file")
+            continue
+        try:
+            result = ProbeResult.model_validate(_read_json(ctx.root, ctx.walk, rel))
+        except Exception as e:
+            ctx.fail("probes", rel, f"not a valid probe result: {_short(_exc(e))}")
+            continue
+        if (result.block, result.name, result.provider) != tuple(m.groups()):
+            ctx.fail("probes", rel, "block, name or provider does not match the file name")
+        for problem in result.check_consistency():
+            ctx.fail("probes", rel, problem)
+        if job.get("offline") is True and result.provider != "echo":
+            ctx.fail("probes", rel, f"offline job holds a result for non-echo provider {result.provider!r}")
+
+
 # -- public API --------------------------------------------------------------
 
 def verify_bundle(root: Path, public_raw: bytes | None = None,
@@ -833,8 +873,11 @@ def verify_bundle(root: Path, public_raw: bytes | None = None,
     signature: str = "pinned" if public_raw is not None else "unsigned"
     rechecked = 0
     stage_records = {"manifest": "manifest.json", "ledger": "ledger.jsonl",
-                     "signature": "manifest.json", "recheck": "job.json", "judging": "judging.json"}
-    for stage in ("manifest", "ledger", "signature", "recheck", "judging"):
+                     "signature": "manifest.json", "recheck": "job.json", "judging": "judging.json",
+                     "probes": "job.json"}
+    stages = ("manifest", "ledger", "signature", "probes") if _is_probe_bundle(ctx) else (
+        "manifest", "ledger", "signature", "recheck", "judging")
+    for stage in stages:
         try:
             if stage == "manifest":
                 _stage_manifest(ctx)
@@ -842,6 +885,8 @@ def verify_bundle(root: Path, public_raw: bytes | None = None,
                 _stage_ledger(ctx)
             elif stage == "signature":
                 signature = _stage_signature(ctx, public_raw, allow_unpinned)
+            elif stage == "probes":
+                _stage_probes(ctx)
             elif stage == "recheck":
                 rechecked = _stage_recheck(ctx)
             else:
