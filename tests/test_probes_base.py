@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+import hallmarked.probes as probes_pkg
 from hallmarked.bundle import BundleWriter
 from hallmarked.checks import CHECKS_VERSION
 from hallmarked.cli import app
@@ -130,9 +131,10 @@ def _roster(tmp_path, text="workers:\n  - {id: w1, provider: echo, model: echo-a
     return p
 
 
-def test_cli_usage_errors(tmp_path):
+def test_cli_usage_errors(tmp_path, monkeypatch):
     r = runner.invoke(app, ["probe", "--roster", str(_roster(tmp_path)), "--out", str(tmp_path / "o")])
     assert r.exit_code == 2 and "allow-echo" in r.output
+    monkeypatch.setattr(probes_pkg, "PROBE_PATHS", [])  # the real registry is no longer empty
     r = runner.invoke(app, ["probe", "--roster", str(_roster(tmp_path)), "--out", str(tmp_path / "o"), "--allow-echo"])
     assert r.exit_code == 2 and "no probes are registered" in r.output
     r = runner.invoke(app, ["probe", "--roster", str(tmp_path / "missing.yaml"), "--out", str(tmp_path / "o")])

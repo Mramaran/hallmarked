@@ -203,7 +203,7 @@ def _run_one(probe: Any, ppath: str, provider: str, model: str, home: Path, scra
     base = dict(block=probe.block, name=probe.name, provider=provider, model=model, offline=offline,
                 openminion_version=openminion_version())
     if probe.needs_live and offline:
-        return ProbeResult(status="not_run", reason="needs a live provider; echo is offline",
+        return ProbeResult(status="not_run", reason="needs a live provider",
                            duration_ms=0, **base)
     scratch.mkdir(parents=True)
     spec_path, out_path = scratch / "spec.json", scratch / "result.json"
