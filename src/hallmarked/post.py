@@ -129,8 +129,47 @@ def make_approval_callback(repo: str, pr: int, body: str, typed: str) -> OneShot
     return OneShotApproval(repo, pr, body, typed)
 
 
-ENV_REFUSED = ("OPENMINION_DISABLE_SECURITY_POLICY", "OPENMINION_POLICY_PATH")  # api/runtime.py:31-39; tools/constants.py:2
+# Environment variables OpenMinion 0.1.25 reads that switch off, relocate or loosen its policy,
+# confirmation, audit or tool-security behaviour, or load code that can replace tools (file:line in
+# the task-5 report, fix round 4). Refused in the process environment, in the config's runtime.env
+# (api/core/infrastructure.py:131-133 copies it into os.environ) and in the merged environment.
+ENV_REFUSED = (
+    "OPENMINION_DISABLE_SECURITY_POLICY",      # api/runtime.py:31,37-39; api/core/bootstrap.py:243
+    "OPENMINION_POLICY_PATH",                  # tools/constants.py:2; modules/tool/cli/_app.py:107
+    "OPENMINION_TOOL_RUNTIME_AUDIT_MODE",      # modules/tool/runtime/audit.py:71-72
+    "OPENMINION_TOOL_EXEC_ENABLE_HOST_EXEC",   # tools/exec/constants.py:7
+    "OPENMINION_TOOL_EXEC_ALLOWLIST_PATHS",    # tools/exec/constants.py:9
+    "OPENMINION_TOOL_EXEC_SAFE_BINS",          # tools/exec/constants.py:12
+    "OPENMINION_TOOL_EXEC_SAFE_BIN_TRUSTED_DIRS",  # tools/exec/constants.py:13
+    "OPENMINION_SECURITY_ALLOWED_ROOTS",       # tools/security/config.py:22
+    "OPENMINION_SUBPROCESS_ENV_ALLOW",         # base/config/env/subprocess.py:10
+    "OPENMINION_PINCHTAB_ALLOW_EXTERNAL",      # tools/browser/providers/pinchtab/binary.py:26
+    "PINCHTAB_ALLOW_REMOTE",                   # tools/browser/providers/pinchtab/constants.py:8
+    "OPENMINION_AUTHORED_TOOL_ALLOWED_DEPS",   # modules/tool/authoring/config.py:3
+    "OPENMINION_INCLUDE_EXPERIMENTAL_AUTHORED_TOOLS",  # modules/tool/schema_service.py:19
+    "OPENMINION_ALLOW_MODEL_EXPOSURE_PROVIDER_FALLBACK",  # modules/tool/registry/exposure.py:17-19
+    "OPENMINION_PLUGIN_PATHS",                 # services/config.py:15 (plugins can register tools)
+)
+# Names not in the list above that still look like policy switches (a later OpenMinion may add some).
+_POLICY_ENV_RE = re.compile(r"POLIC|PERMISSION|APPROV|CONFIRM|SECURITY|BYPASS|YOLO|GRANT|TRUST|SANDBOX|UNSAFE"
+                            r"|DANGER|AUDIT|ALLOW|HOST_EXEC|PLUGIN")
+# OpenMinion never applies these from runtime.env (api/core/infrastructure.py:55-59, :132) and the
+# ConfigManager overwrites them with the explicit roots (base/config/manager.py:34-36).
+_ROOT_ENV = ("OPENMINION_HOME", "OPENMINION_DATA_ROOT", "OPENMINION_GENERATED_ROOT")
 ASK_POLICY = {"mode": "ask", "default_action": "require_confirm", "allow_read_only_without_prompt": True, "rules": []}
+
+
+def policy_env_names(names: Any, *, openminion_only: bool) -> list[str]:
+    """The names among `names` that are refused: the listed ones, and any whose name looks like a
+    policy switch (only OPENMINION_* names when `openminion_only`, as for the user's own shell)."""
+    hits = []
+    for raw in names:
+        name = str(raw or "").strip()
+        upper = name.upper()
+        if upper in ENV_REFUSED or (_POLICY_ENV_RE.search(upper)
+                                    and (not openminion_only or upper.startswith("OPENMINION_"))):
+            hits.append(name)
+    return sorted(set(hits))
 
 
 def check_confirm_posture(config: Any) -> None:
@@ -154,18 +193,41 @@ def check_confirm_posture(config: Any) -> None:
             raise PostRefused(f"OpenMinion {where} has an allow default or per-tool rules; refusing")
 
 
-def controlled_config(out_dir: Path, base_config: Path | None = None,
-                      environ: dict[str, str] | None = None) -> Path:
-    """Writes <out_dir>/agents.json: the user's OpenMinion config (providers, models) with the global
-    and every agent's action_policy forced to ask, reads it back through OpenMinion's own loader and
-    checks the result. Refuses first when an environment variable that disables policy is set
-    (checked on the raw environment and through OpenMinion's EnvironmentConfig, which merges its sources)."""
+def _normalized_env(raw: Any) -> dict[str, str]:
+    """runtime.env as OpenMinion applies it (services/runtime/env.py:10-17): stripped, empty skipped."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise PostRefused("the OpenMinion config's runtime.env is not an object; cannot establish what it sets")
+    out = {}
+    for k, v in raw.items():
+        key, value = str(k or "").strip(), str(v if v is not None else "").strip()
+        if key and value:
+            out[key] = value
+    return out
+
+
+def prepare_controlled_config(out_dir: Path, base_config: Path | None = None,
+                              environ: dict[str, str] | None = None) -> tuple[Path, dict[str, str]]:
+    """Writes <out_dir>/agents.json, a controlled copy of the user's OpenMinion config, and returns it
+    with the environment the sender must set while it runs (carried values, never written to disk).
+
+    Refused (PostRefused, nothing written) when a policy/security/approval variable (ENV_REFUSED or a
+    name that looks like one) is set in the process environment, in the config's runtime.env (as
+    OpenMinion's own loader reads it) or in the environment the runtime will see once runtime.env is
+    applied. In the copy: `storage` is dropped (the fresh home's state path applies); the global and
+    every agent's action_policy are forced to ask; runtime.env is emptied and its values carried in the
+    environment instead (root keys dropped, as OpenMinion does); each inline providers.<name>.api_key
+    (OpenMinion's inline secret fields, modules/policy/diagnostics/security.py:568-576) is replaced by
+    api_key_env naming a per-run variable that carries the value, so the inline key still takes
+    precedence (factory.py:384-398); runtime.ipc_token is blanked. Other sections are copied as they
+    are. The copy is read back through OpenMinion's load_config and checked."""
     from openminion.base.config.env import EnvironmentConfig
     from openminion.base.config.io import load_config, resolve_config_path
 
     env = dict(os.environ if environ is None else environ)
     merged = EnvironmentConfig.from_sources(process_env=env)
-    for name in ENV_REFUSED:
+    for name in policy_env_names(set(env) | set(merged.values), openminion_only=True):
         if env.get(name, "").strip() or merged.has(name):
             raise PostRefused(f"{name} is set; it can switch off OpenMinion's confirmation. Unset it to post")
     try:
@@ -173,6 +235,36 @@ def controlled_config(out_dir: Path, base_config: Path | None = None,
         payload = json.loads(src.read_text(encoding="utf-8")) if src.is_file() else {}
         if not isinstance(payload, dict):
             raise ValueError("config is not a JSON object")
+        runtime = payload.get("runtime")
+        if runtime is not None and not isinstance(runtime, dict):
+            raise ValueError("runtime is not an object")
+        raw_env = (runtime or {}).get("env")
+        loaded_env = load_config(str(src)).runtime.env if src.is_file() else {}  # what OpenMinion reads
+        names = set(raw_env or {}) if isinstance(raw_env, dict) else set()
+        refused = policy_env_names(names | set(loaded_env or {}), openminion_only=False)
+        if refused:
+            raise PostRefused(f"the OpenMinion config's runtime.env sets {', '.join(refused)}; it can switch off "
+                              "OpenMinion's confirmation. Remove it to post")
+        carried = {k: v for k, v in _normalized_env(raw_env).items() if k not in _ROOT_ENV}
+        carried.update({k: v for k, v in _normalized_env(loaded_env).items()
+                        if k not in _ROOT_ENV and k not in carried})
+        tag = uuid.uuid4().hex[:12].upper()
+        providers = payload.get("providers")
+        if isinstance(providers, dict):
+            for pname, prov in providers.items():
+                if isinstance(prov, dict) and str(prov.get("api_key") or "").strip():
+                    var = f"HALLMARKED_POST_{re.sub(r'[^A-Z0-9]', '_', str(pname).upper())}_KEY_{tag}"
+                    carried[var] = str(prov["api_key"]).strip()
+                    prov["api_key"], prov["api_key_env"] = "", var
+        if isinstance(runtime, dict):
+            runtime["env"] = {}
+            if "ipc_token" in runtime:
+                runtime["ipc_token"] = ""
+        effective = EnvironmentConfig.from_sources(runtime_env=carried, process_env=env)
+        late = policy_env_names([k for k, v in effective.values.items() if v.strip()], openminion_only=True)
+        late += policy_env_names(carried, openminion_only=False)
+        if late:  # cannot happen after the checks above; kept so a change to them cannot slip through
+            raise PostRefused(f"the environment OpenMinion would run with sets {', '.join(late)}; refusing")
         payload.pop("storage", None)  # the fresh home's default state path applies, never the user's database
         payload["action_policy"] = dict(ASK_POLICY, rules=[])
         if isinstance(payload.get("agents"), dict):
@@ -183,12 +275,21 @@ def controlled_config(out_dir: Path, base_config: Path | None = None,
         fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(payload, f)
-        check_confirm_posture(load_config(str(out)))
+        loaded = load_config(str(out))
+        check_confirm_posture(loaded)
+        if loaded.runtime.env:
+            raise PostRefused("the controlled OpenMinion config still has a runtime.env; refusing")
     except PostRefused:
         raise
     except Exception as e:  # noqa: BLE001
         raise PostRefused(f"cannot establish OpenMinion's confirm posture: {type(e).__name__}: {e}") from e
-    return out
+    return out, carried
+
+
+def controlled_config(out_dir: Path, base_config: Path | None = None,
+                      environ: dict[str, str] | None = None) -> Path:
+    """prepare_controlled_config without the carried environment (the written config's path)."""
+    return prepare_controlled_config(out_dir, base_config, environ)[0]
 
 
 def check_isolated_home(config_file: Path, home: Path, data: Path) -> Path:
@@ -233,12 +334,26 @@ def _default_runtime(config_path: Path, home_root: Path, data_root: Path) -> Any
                                        logging_mode="interactive")
 
 
+def _runtime_policy_env(runtime: Any) -> list[str]:
+    """Refused names the built runtime can see: os.environ (runtime.env was applied into it) and
+    the runtime's own config env (infrastructure.py:134 sets it to the merged snapshot)."""
+    seen = {k for k, v in os.environ.items() if str(v).strip()}
+    cfg_env = getattr(getattr(getattr(runtime, "config", None), "runtime", None), "env", None)
+    if isinstance(cfg_env, dict):
+        seen |= {k for k, v in cfg_env.items() if str(v or "").strip()}
+    return policy_env_names(seen, openminion_only=True)
+
+
 def send_via_agent(repo: str, pr: int, body: str, approval_callback: ApprovalCallback, *,
                    config_path: Path, home_root: Path, data_root: Path,
-                   make_runtime: Callable[[Path, Path, Path], Any] = _default_runtime) -> dict:
+                   make_runtime: Callable[[Path, Path, Path], Any] = _default_runtime,
+                   env: dict[str, str] | None = None) -> dict:
     """OpenMinion's `github.post_pr_review` through an Agent on a runtime built from `config_path` (a
     controlled config) with explicit, fresh home and data roots, and a fresh session id (no stored per-session policy override). The model is only told
-    to make that one call; the callback refuses other arguments and any second call. Agent.run does
+    to make that one call; the callback refuses other arguments and any second call. `env` (the
+    carried values from prepare_controlled_config) is set in os.environ only while the runtime is
+    built and run, without overwriting the process environment, then removed. If the built runtime
+    sees a refused policy variable, nothing is run (ok False, possibly_sent False). Agent.run does
     not expose the tool result, so a run whose callback approved reports ok None (unconfirmed). If the
     callback never approved, ok is False; if it was never even asked, `possibly_sent` is True."""
     from openminion import Agent  # lazy: importing openminion is slow
@@ -251,8 +366,24 @@ def send_via_agent(repo: str, pr: int, body: str, approval_callback: ApprovalCal
         calls.append({"tool": tool_name, "approved": approved})
         return approved
 
-    runtime = make_runtime(config_path, home_root, data_root)
+    added = [k for k in (env or {}) if k not in os.environ]
+    for k in added:
+        os.environ[k] = env[k]  # type: ignore[index]
     try:
+        return _send_on_runtime(make_runtime(config_path, home_root, data_root), Agent, owner, name, pr, body,
+                                recording, calls)
+    finally:
+        for k in added:
+            os.environ.pop(k, None)
+
+
+def _send_on_runtime(runtime: Any, Agent: Any, owner: str, name: str, pr: int, body: str,
+                     recording: ApprovalCallback, calls: list[dict[str, Any]]) -> dict:
+    try:
+        leaked = _runtime_policy_env(runtime)
+        if leaked:
+            return {"approval_calls": calls, "ok": False, "possibly_sent": False,
+                    "error": f"refused: the OpenMinion runtime sees {', '.join(leaked)}; nothing was run"}
         agent = Agent(instructions=f"Call the tool {POST_TOOL} exactly once with the arguments you are given. "
                                     "Do not change them and do not call any other tool.",
                       tools=[POST_TOOL], forced_tools=[POST_TOOL], runtime=runtime,
@@ -276,16 +407,20 @@ def send_via_agent(repo: str, pr: int, body: str, approval_callback: ApprovalCal
 
 class ControlledSender:
     """The default sender. `preflight()` (called by run_post before anything is shown) makes a fresh
-    private OpenMinion home (mkdtemp, mode 0700) holding only a controlled copy of the user's config,
-    refuses if it cannot establish that OpenMinion asks, if any OpenMinion path would lie outside that
-    home, or if its policy store holds a grant; `close()` removes the home. The GitHub token and the
-    provider credentials stay in the environment; nothing of them is written."""
+    private OpenMinion home (mkdtemp, mode 0700) holding only a controlled copy of the user's config
+    (see prepare_controlled_config), refuses if it cannot establish that OpenMinion asks (including a
+    policy variable in the environment or the config's runtime.env), if any OpenMinion path would lie
+    outside that home, or if its policy store holds a grant; `close()` removes the home. Inline
+    provider api_keys and runtime.env values are not written: they are kept in memory and set in the
+    process environment only during the send. The rest of the user's config (e.g. channel or MCP
+    settings) is copied as it is into the 0600 file, which close() removes."""
 
     def __init__(self, base_config: Path | None = None, environ: dict[str, str] | None = None):
         self._base, self._environ = base_config, environ
         self._home: Path | None = None
         self._data: Path | None = None
         self._config: Path | None = None
+        self._env: dict[str, str] = {}
 
     def preflight(self) -> None:
         self.close()
@@ -293,7 +428,7 @@ class ControlledSender:
         try:
             self._data = self._home / ".openminion"
             self._data.mkdir(mode=0o700)
-            self._config = controlled_config(self._data, self._base, self._environ)
+            self._config, self._env = prepare_controlled_config(self._data, self._base, self._environ)
             check_isolated_home(self._config, self._home, self._data)
         except PostRefused:
             self.close()
@@ -308,12 +443,13 @@ class ControlledSender:
         if self._home is not None:
             shutil.rmtree(self._home, ignore_errors=True)
         self._home = self._data = self._config = None
+        self._env = {}
 
     def __call__(self, repo: str, pr: int, body: str, approval_callback: ApprovalCallback) -> dict:
         if self._config is None or self._home is None or self._data is None:
             raise RuntimeError("preflight() must succeed before sending")
         return send_via_agent(repo, pr, body, approval_callback, config_path=self._config,
-                              home_root=self._home, data_root=self._data)
+                              home_root=self._home, data_root=self._data, env=dict(self._env))
 
 
 openminion_sender: PrReviewSender = ControlledSender()

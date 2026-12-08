@@ -555,7 +555,7 @@ def test_cli_controlled_sender_sends_through_controlled_config(cli_env, cli_bund
         monkeypatch.delenv(n, raising=False)
     seen = {}
 
-    def fake(repo, pr, body, cb, *, config_path, home_root, data_root):
+    def fake(repo, pr, body, cb, *, config_path, home_root, data_root, env=None):
         cfg = load_config(str(config_path))
         seen.update(mode=cfg.action_policy.mode, path=Path(config_path), home=Path(home_root), data=Path(data_root),
                     home_mode=Path(home_root).stat().st_mode & 0o777)
@@ -640,8 +640,8 @@ def test_users_allow_grant_is_not_visible_to_the_sender(tmp_path, monkeypatch):
     # the user's environment and config point at the home that holds the grant
     monkeypatch.setenv("OPENMINION_HOME", str(user))
     monkeypatch.setenv("OPENMINION_DATA_ROOT", str(user / ".openminion"))
-    monkeypatch.delenv("OPENMINION_DISABLE_SECURITY_POLICY", raising=False)
-    monkeypatch.delenv("OPENMINION_POLICY_PATH", raising=False)
+    for n in post_mod.ENV_REFUSED:
+        monkeypatch.delenv(n, raising=False)
     sender = post_mod.ControlledSender(base_config=_cfg(tmp_path, {"storage": {"path": str(user / "s.db")}}))
     sender.preflight()
     try:
@@ -666,3 +666,120 @@ def test_sender_passes_fresh_roots_to_the_runtime(monkeypatch):
     post_mod.send_via_agent("octo/widgets", 7, "text", make_approval_callback("octo/widgets", 7, "text", "yes"),
                             config_path=Path("c.json"), home_root=Path("h"), data_root=Path("d"), make_runtime=make)
     assert seen == {"config": Path("c.json"), "home": Path("h"), "data": Path("d")}
+
+
+# -- fix round 4: policy overrides from the config's runtime.env; inline secrets never written ----
+
+def _om_disables_policy(cfg_path: Path) -> bool:
+    """What OpenMinion's runtime bootstrap decides for this config (api/runtime.py:37-39, bootstrap.py:243)."""
+    from openminion.api.runtime import APIRuntime
+    from openminion.base.config.io import load_config
+    return APIRuntime._security_policy_disabled(load_config(str(cfg_path)).runtime.env)
+
+
+@pytest.mark.parametrize("name", ["OPENMINION_DISABLE_SECURITY_POLICY", "OPENMINION_POLICY_PATH",
+                                  "OPENMINION_TOOL_RUNTIME_AUDIT_MODE", "OPENMINION_TOOL_EXEC_ENABLE_HOST_EXEC",
+                                  "OPENMINION_PLUGIN_PATHS", "OPENMINION_SOME_FUTURE_APPROVAL_MODE",
+                                  "MY_PERMISSION_MODE"])
+def test_runtime_env_policy_entry_is_refused(tmp_path, name):
+    out = tmp_path / "out"
+    out.mkdir()
+    base = _cfg(tmp_path, {"runtime": {"env": {name: "1", "OPENMINION_LOG_LEVEL": "info"}}})
+    with pytest.raises(PostRefused, match=name):
+        post_mod.controlled_config(out, base, environ={})
+    assert not (out / "agents.json").exists()
+
+
+def test_runtime_env_disable_security_policy_is_real_and_refused(tmp_path):
+    base = _cfg(tmp_path, {"runtime": {"env": {"OPENMINION_DISABLE_SECURITY_POLICY": "1"}}})
+    assert _om_disables_policy(base)  # real OpenMinion loading: this config would switch the policy off
+    out = tmp_path / "out"
+    out.mkdir()
+    with pytest.raises(PostRefused, match="runtime.env"):
+        post_mod.controlled_config(out, base, environ={})
+
+
+def test_cli_runtime_env_override_exits_2_and_sender_never_built(cli_env, cli_bundle, tmp_path, monkeypatch):
+    import os
+    monkeypatch.setattr(cli_mod, "_has_terminal", lambda: True)
+    for n in post_mod.ENV_REFUSED:
+        monkeypatch.delenv(n, raising=False)
+    built = []
+    monkeypatch.setattr(post_mod, "send_via_agent", lambda *a, **k: built.append(a))
+    monkeypatch.setattr(post_mod, "_default_runtime", lambda *a: built.append(a))
+    base = _cfg(tmp_path, {"runtime": {"env": {"OPENMINION_DISABLE_SECURITY_POLICY": "1"}}})
+    sender = post_mod.ControlledSender(base_config=base)
+    monkeypatch.setattr(post_mod, "openminion_sender", sender)
+    res = runner.invoke(app, cli_args(cli_env, cli_bundle.bundle_root, tmp_path), input="yes\n")
+    assert res.exit_code == 2 and "OPENMINION_DISABLE_SECURITY_POLICY" in res.output and built == []
+    assert "type yes" not in res.output and not (tmp_path / "posts").exists()
+    assert "OPENMINION_DISABLE_SECURITY_POLICY" not in os.environ and sender._home is None
+
+
+def test_runtime_env_is_carried_in_the_environment_not_written(tmp_path):
+    from openminion.base.config.io import load_config
+    out = tmp_path / "out"
+    out.mkdir()
+    base = _cfg(tmp_path, {"runtime": {"env": {"OPENAI_API_KEY": "sk-from-runtime-env", "OPENMINION_LOG_LEVEL": "info",
+                                               "OPENMINION_HOME": "/elsewhere", "EMPTY": ""}}})
+    path, carried = post_mod.prepare_controlled_config(out, base, environ={})
+    assert b"sk-from-runtime-env" not in path.read_bytes()
+    assert load_config(str(path)).runtime.env == {}
+    # same values OpenMinion would apply (apply_runtime_environment skips empty and root keys)
+    assert carried == {"OPENAI_API_KEY": "sk-from-runtime-env", "OPENMINION_LOG_LEVEL": "info"}
+
+
+def test_inline_provider_key_is_not_written_and_still_wins(tmp_path):
+    from openminion.base.config.io import load_config
+    from openminion.modules.llm.providers.factory import _resolve_api_key
+    out = tmp_path / "out"
+    out.mkdir()
+    base = _cfg(tmp_path, {"providers": {"openai": {"api_key": "sk-inline-secret", "model": "m"}},
+                           "runtime": {"ipc_token": "ipc-secret"}})
+    path, carried = post_mod.prepare_controlled_config(out, base, environ={})
+    raw = path.read_bytes()
+    assert b"sk-inline-secret" not in raw and b"ipc-secret" not in raw
+    cfg = load_config(str(path))
+    assert cfg.providers.openai.api_key == "" and cfg.providers.openai.model == "m"
+    # the inline key still wins over a user's OPENAI_API_KEY, exactly as before (factory.py:384-398)
+    env = {"OPENAI_API_KEY": "sk-users-env", **carried}
+    assert _resolve_api_key(config_key=cfg.providers.openai.api_key, env_name=cfg.providers.openai.api_key_env,
+                            default_env="OPENAI_API_KEY", env=env) == "sk-inline-secret"
+
+
+def test_sender_applies_carried_env_only_while_sending(monkeypatch):
+    import os
+    monkeypatch.setenv("KEEP_ME", "process")
+    monkeypatch.delenv("HM_CARRIED", raising=False)
+    seen = {}
+
+    def make(*a):
+        seen.update(carried=os.environ.get("HM_CARRIED"), keep=os.environ.get("KEEP_ME"))
+        return object()
+    _fake_openminion(monkeypatch, lambda m, cb: None)
+    post_mod.send_via_agent("octo/widgets", 7, "text", make_approval_callback("octo/widgets", 7, "text", "yes"),
+                            config_path=Path("c.json"), home_root=Path("h"), data_root=Path("d"), make_runtime=make,
+                            env={"HM_CARRIED": "v", "KEEP_ME": "runtime-env"})
+    assert seen == {"carried": "v", "keep": "process"}  # process env wins, as in OpenMinion
+    assert "HM_CARRIED" not in os.environ and os.environ["KEEP_ME"] == "process"
+
+
+@pytest.mark.parametrize("where", ["os.environ", "runtime.config"])
+def test_sender_refuses_when_the_built_runtime_sees_a_policy_override(monkeypatch, where):
+    import types
+    monkeypatch.delenv("OPENMINION_DISABLE_SECURITY_POLICY", raising=False)
+    ran, closed = [], []
+
+    def make(*a):
+        env = {}
+        if where == "os.environ":
+            monkeypatch.setenv("OPENMINION_DISABLE_SECURITY_POLICY", "1")  # as apply_runtime_environment would
+        else:
+            env = {"OPENMINION_DISABLE_SECURITY_POLICY": "1"}
+        return types.SimpleNamespace(config=types.SimpleNamespace(runtime=types.SimpleNamespace(env=env)),
+                                     close=lambda: closed.append(1))
+    _fake_openminion(monkeypatch, lambda m, cb: ran.append(1))
+    r = post_mod.send_via_agent("octo/widgets", 7, "text", make_approval_callback("octo/widgets", 7, "text", "yes"),
+                                config_path=Path("c.json"), home_root=Path("h"), data_root=Path("d"), make_runtime=make)
+    assert r["ok"] is False and r["possibly_sent"] is False and "OPENMINION_DISABLE_SECURITY_POLICY" in r["error"]
+    assert ran == [] and closed == [1]
