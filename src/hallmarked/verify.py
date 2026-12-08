@@ -891,6 +891,58 @@ def _stage_probes(ctx: _Ctx) -> None:
             ctx.fail("probes", rel, f"offline job holds a result for non-echo provider {result.provider!r}")
 
 
+# -- stage: post (job.json kind == "post") ----------------------------------
+
+def _is_post_bundle(ctx: _Ctx) -> bool:
+    try:
+        job = _read_json(ctx.root, ctx.walk, "job.json")
+    except Exception:
+        return False
+    return isinstance(job, dict) and job.get("kind") == "post"
+
+
+_POST_FILES = frozenset({"job.json", "ledger.jsonl", "manifest.json", "post.json", "body.md"})
+_POST_CORE = ("repo", "pr", "body_sha256", "source")
+_POST_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def _stage_post(ctx: _Ctx) -> None:
+    """A post record holds exactly job.json, post.json and body.md. post.json repeats job.json's
+    repo, PR, body hash and source, body.md hashes to body_sha256, the typed approval is exactly
+    `yes` and the sender result is an object. Whether the comment was sent is the sender's word."""
+    job = _read_json(ctx.root, ctx.walk, "job.json")
+    if not isinstance(job, dict):
+        return
+    extra = sorted(ctx.walk.files - _POST_FILES)
+    missing = sorted(_POST_FILES - ctx.walk.files)
+    if extra or missing:
+        ctx.fail("post", "post.json", f"unexpected files {_short(extra)}, missing files {_short(missing)}")
+        return
+    post = _read_json(ctx.root, ctx.walk, "post.json")
+    if not isinstance(post, dict):
+        ctx.fail("post", "post.json", "not a JSON object")
+        return
+    for key in _POST_CORE:
+        if post.get(key) != job.get(key):
+            ctx.fail("post", "post.json", f"{key} differs from job.json")
+    repo, pr = post.get("repo"), post.get("pr")
+    if not isinstance(repo, str) or not _POST_REPO_RE.fullmatch(repo):
+        ctx.fail("post", "post.json", "repo is not OWNER/REPO")
+    if isinstance(pr, bool) or not isinstance(pr, int) or pr < 1:
+        ctx.fail("post", "post.json", "pr is not a positive number")
+    if post.get("body_sha256") != sha256_file(ctx.root / "body.md"):
+        ctx.fail("post", "body.md", "sha256 does not match post.json body_sha256")
+    source = post.get("source")
+    if (not isinstance(source, dict) or not all(isinstance(source.get(k), str) and source.get(k)
+                                                for k in ("job_id", "manifest_sha256", "root_hash", "signature"))):
+        ctx.fail("post", "post.json", "source must name the job id, manifest sha256, root hash and signature")
+    approval = post.get("approval")
+    if not isinstance(approval, dict) or approval.get("typed") != "yes":
+        ctx.fail("post", "post.json", "approval is not a typed yes")
+    if not isinstance(post.get("result"), dict):
+        ctx.fail("post", "post.json", "result is not an object")
+
+
 # -- stage: roles (only when job.json records "memory", plan 4) -------------
 
 def _stage_roles(ctx: _Ctx) -> None:
@@ -983,9 +1035,13 @@ def verify_bundle(root: Path, public_raw: bytes | None = None,
     rechecked = 0
     stage_records = {"manifest": "manifest.json", "ledger": "ledger.jsonl",
                      "signature": "manifest.json", "recheck": "job.json", "judging": "judging.json",
-                     "probes": "job.json", "roles": "job.json", "triage": "job.json"}
-    stages = ("manifest", "ledger", "signature", "probes") if _is_probe_bundle(ctx) else (
-        "manifest", "ledger", "signature", "recheck", "judging", "roles", "triage")
+                     "probes": "job.json", "post": "job.json", "roles": "job.json", "triage": "job.json"}
+    if _is_probe_bundle(ctx):
+        stages = ("manifest", "ledger", "signature", "probes")
+    elif _is_post_bundle(ctx):
+        stages = ("manifest", "ledger", "signature", "post")
+    else:
+        stages = ("manifest", "ledger", "signature", "recheck", "judging", "roles", "triage")
     for stage in stages:
         try:
             if stage == "manifest":
@@ -996,6 +1052,8 @@ def verify_bundle(root: Path, public_raw: bytes | None = None,
                 signature = _stage_signature(ctx, public_raw, allow_unpinned)
             elif stage == "probes":
                 _stage_probes(ctx)
+            elif stage == "post":
+                _stage_post(ctx)
             elif stage == "recheck":
                 rechecked = _stage_recheck(ctx)
             elif stage == "roles":

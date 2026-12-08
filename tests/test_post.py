@@ -1,0 +1,379 @@
+"""`hallmarked post`: every refusal exits 2 and sends nothing; the approved path sends once.
+
+Bundles are written by the real orchestrator (only the worker process is stubbed, as in
+test_verify_judging), so the real verify_bundle runs against them. The sender is always a fake:
+nothing here can reach GitHub."""
+import json
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from conftest import BASE, HEAD, RUBRIC_DIR
+from hallmarked import cli as cli_mod
+from hallmarked import post as post_mod
+from hallmarked.cli import app
+from hallmarked.orchestrator import Budgets, run_job
+from hallmarked.post import PostRefused, make_approval_callback, run_post
+from hallmarked.roster import Roster, WorkerSpec
+from hallmarked.signing import generate_keypair, load_key, write_keypair
+from hallmarked.snapshot import GitSnapshot
+from hallmarked.verify import verify_bundle
+from test_verify_judging import A, A2, _fake_spawn, review_json, verdict_json
+
+runner = CliRunner()
+REMOTE = "https://github.com/octo/widgets"
+TARGET = {"remote_url": REMOTE, "pr": 7, "base_branch": "main", "base_sha": "a" * 40, "head_sha": "b" * 40}
+
+
+class FakeSender:
+    def __init__(self, result=None, exc=None):
+        self.calls, self.result, self.exc, self.approved = [], result or {"ok": True, "id": 1}, exc, None
+
+    def __call__(self, repo, pr, body, approval_callback):
+        self.calls.append((repo, pr, body))
+        self.approved = approval_callback(post_mod.POST_TOOL, {"owner": repo.split("/")[0],
+                                          "repo": repo.split("/")[1], "number": pr, "body": body}, "ap1")
+        if self.exc:
+            raise self.exc
+        return self.result
+
+
+@pytest.fixture
+def stub_worker(monkeypatch):
+    monkeypatch.setattr("hallmarked.orchestrator._Job._spawn", _fake_spawn)
+    monkeypatch.setattr("hallmarked.orchestrator.prepare_home", lambda *a, **k: None)
+    monkeypatch.setattr("hallmarked.orchestrator.preflight",
+                        lambda home, **k: {"ok": True, "summary": {}, "failed_checks": []})
+
+
+@pytest.fixture
+def keys():
+    return generate_keypair()
+
+
+@pytest.fixture
+def make_bundle(tmp_path, make_repo, stub_worker, keys):
+    priv, _ = keys
+    counter = [0]
+
+    def build(kind="live", target=TARGET):
+        counter[0] += 1
+        repo, base, head = make_repo(BASE, HEAD) if counter[0] == 1 else (tmp_path / "repo", None, None)
+        if counter[0] > 1:
+            import subprocess
+            head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD~1"], text=True).strip()
+        snap = GitSnapshot(repo, base, head)
+        msgs = tmp_path / f"msgs{counter[0]}"
+        msgs.mkdir()
+
+        def put(name, text):
+            p = msgs / name
+            p.write_text(text, encoding="utf-8")
+            return [p]
+
+        files = {"w1": put("w1", review_json(A)), "w2": put("w2", review_json(A2)),
+                 "j1.w1.attempt1.chunk0": put("a", verdict_json({0: "uphold"})),
+                 "j2.w1.attempt1.chunk0": put("b", verdict_json({0: "uphold"})),
+                 "j1.w2.attempt1.chunk0": put("c", verdict_json({0: "uphold"})),
+                 "j2.w2.attempt1.chunk0": put("d", verdict_json({0: "uphold"}))}
+        prov = ("echo", "echo") if kind == "echo" else ("prov-a", "prov-b")
+        ros = Roster(workers=[WorkerSpec(id="w1", provider=prov[0], model="m-w1"),
+                              WorkerSpec(id="w2", provider=prov[1], model="m-w2")],
+                     judges=[WorkerSpec(id="j1", provider=prov[0], model="m-j1"),
+                             WorkerSpec(id="j2", provider=prov[1], model="m-j2")])
+        res = run_job(tmp_path / f"job{counter[0]}", snap, ros, RUBRIC_DIR, Budgets(),
+                      allow_echo=kind == "echo", private_key=priv, message_files=files, target=target)
+        return res
+
+    return build
+
+
+def go(bundle, keys, tmp_path, sender, *, repo="octo/widgets", pr=7, tty=True, answer="yes",
+       verifier=verify_bundle, public=None):
+    priv, pub = keys
+    out: list[str] = []
+
+    def read(prompt):
+        if answer is None:
+            raise EOFError
+        return answer
+
+    return run_post(bundle, repo, pr, public or pub, priv, tmp_path / "posts", has_tty=tty, read=read,
+                    write=out.append, sender=sender, verifier=verifier), out
+
+
+def refused(bundle, keys, tmp_path, **kw):
+    sender = kw.pop("sender", FakeSender())
+    with pytest.raises(PostRefused):
+        go(bundle, keys, tmp_path, sender, **kw)
+    assert sender.calls == []
+    assert not (tmp_path / "posts").exists()
+    return sender
+
+
+def test_approved_path_sends_once_and_record_verifies(make_bundle, keys, tmp_path):
+    res = make_bundle()
+    assert res.status == "accepted"
+    sender = FakeSender()
+    outcome, shown = go(res.bundle_root, keys, tmp_path, sender)
+    assert len(sender.calls) == 1
+    repo, pr, body = sender.calls[0]
+    assert (repo, pr) == ("octo/widgets", 7)
+    assert body.startswith((res.bundle_root / "final_review.md").read_text(encoding="utf-8").rstrip())
+    assert "hallmarked verify" in body and res.root_hash in body
+    assert sender.approved is True
+    assert "\n".join(shown).count(body) == 1  # the full comment was shown
+    rec = outcome.record_dir
+    assert rec == tmp_path / "posts" / res.bundle_root.parent.name
+    rep = verify_bundle(rec, keys[1])
+    assert rep.ok, rep.failures
+    data = json.loads((rec / "post.json").read_text(encoding="utf-8"))
+    assert data["repo"] == "octo/widgets" and data["pr"] == 7 and data["approval"]["typed"] == "yes"
+    assert data["source"]["root_hash"] == res.root_hash and data["result"] == {"ok": True, "id": 1}
+    assert json.loads((rec / "job.json").read_text(encoding="utf-8"))["kind"] == "post"
+
+
+def test_original_bundle_is_untouched(make_bundle, keys, tmp_path):
+    res = make_bundle()
+    before = {p.name: p.read_bytes() for p in res.bundle_root.rglob("*") if p.is_file()}
+    go(res.bundle_root, keys, tmp_path, FakeSender())
+    assert {p.name: p.read_bytes() for p in res.bundle_root.rglob("*") if p.is_file()} == before
+    assert verify_bundle(res.bundle_root, keys[1]).ok
+
+
+def test_sender_failure_is_recorded_and_record_verifies(make_bundle, keys, tmp_path):
+    res = make_bundle()
+    outcome, _ = go(res.bundle_root, keys, tmp_path, FakeSender(exc=RuntimeError("boom")))
+    assert outcome.result["ok"] is False and "boom" in outcome.result["error"]
+    assert verify_bundle(outcome.record_dir, keys[1]).ok
+
+
+def test_no_tty_refused(make_bundle, keys, tmp_path):
+    refused(make_bundle().bundle_root, keys, tmp_path, tty=False)
+
+
+@pytest.mark.parametrize("answer", ["no", "y", "YES", "Yes", "yes please", "", None])
+def test_anything_but_typed_yes_refused(make_bundle, keys, tmp_path, answer):
+    refused(make_bundle().bundle_root, keys, tmp_path, answer=answer)
+
+
+def test_offline_job_refused(make_bundle, keys, tmp_path):
+    res = make_bundle("echo")
+    assert res.status == "accepted"
+    refused(res.bundle_root, keys, tmp_path)
+
+
+def test_blocked_job_refused(tmp_path, make_repo, stub_worker, keys):
+    repo, base, head = make_repo(BASE, HEAD)
+    ros = Roster(workers=[WorkerSpec(id="w1", provider="echo", model="m"), WorkerSpec(id="w2", provider="echo", model="n")],
+                 judges=[WorkerSpec(id="j1", provider="echo", model="o"), WorkerSpec(id="j2", provider="echo", model="p")])
+    res = run_job(tmp_path / "job", GitSnapshot(repo, base, head), ros, RUBRIC_DIR, Budgets(),
+                  private_key=keys[0], target=TARGET)
+    assert res.status == "blocked"
+    refused(res.bundle_root, keys, tmp_path)
+
+
+def test_other_repo_refused(make_bundle, keys, tmp_path):
+    refused(make_bundle().bundle_root, keys, tmp_path, repo="octo/other")
+
+
+def test_other_pr_refused(make_bundle, keys, tmp_path):
+    refused(make_bundle().bundle_root, keys, tmp_path, pr=8)
+
+
+def test_bundle_without_pr_target_refused(make_bundle, keys, tmp_path):
+    res = make_bundle(target={"repo": "widgets", "base": "x", "head": "y"})
+    refused(res.bundle_root, keys, tmp_path)
+
+
+def test_tampered_bundle_refused(make_bundle, keys, tmp_path):
+    res = make_bundle()
+    with open(res.bundle_root / "final_review.md", "a", encoding="utf-8") as f:
+        f.write("\nextra\n")
+    refused(res.bundle_root, keys, tmp_path)
+
+
+def test_wrong_pinned_key_refused(make_bundle, keys, tmp_path):
+    other_priv, other_pub = generate_keypair()
+    res = make_bundle()
+    with pytest.raises(PostRefused):
+        run_post(res.bundle_root, "octo/widgets", 7, other_pub, other_priv, tmp_path / "posts", has_tty=True,
+                 read=lambda p: "yes", write=lambda s: None, sender=(s := FakeSender()))
+    assert s.calls == [] and not (tmp_path / "posts").exists()
+
+
+def test_key_not_matching_public_key_refused(make_bundle, keys, tmp_path):
+    refused(make_bundle().bundle_root, keys, tmp_path, public=generate_keypair()[1])
+
+
+def test_canary_job_refused(make_bundle, keys, tmp_path):
+    res = make_bundle()
+
+    class Ok:
+        ok, signature, rechecked, failures = True, "pinned", 1, []
+
+    real = json.loads((res.bundle_root / "job.json").read_text(encoding="utf-8"))
+    assert "canary" not in real
+    # the verifier is injected so that a canary-marked job.json reaches the job-level refusal
+    job = {**real, "canary": "review"}
+    with pytest.raises(PostRefused, match="canary"):
+        post_mod.check_postable(job, {"status": "accepted"}, "octo/widgets", 7)
+
+
+@pytest.mark.parametrize("job,result,msg", [
+    ({"kind": "probe"}, {"status": "accepted"}, "not a code review"),
+    ({"kind": "post"}, {"status": "accepted"}, "not a code review"),
+    ({"offline": True}, {"status": "accepted"}, "offline"),
+    ({"offline": False, "roster": {"workers": [{"provider": "echo"}], "judges": []}}, {"status": "accepted"}, "offline"),
+    ({"roster": {"workers": [], "judges": []}}, {"status": "needs_human"}, "accepted"),
+])
+def test_check_postable_refusals(job, result, msg):
+    base = {"id": "job1", "offline": False, "roster": {"workers": [{"provider": "p"}], "judges": [{"provider": "q"}]},
+            "target": {"remote_url": REMOTE, "pr": 7}}
+    with pytest.raises(PostRefused, match=msg):
+        post_mod.check_postable({**base, **job}, result, "octo/widgets", 7)
+
+
+def test_check_postable_repo_case_insensitive_and_ok():
+    job = {"id": "job1", "offline": False, "roster": {"workers": [{"provider": "p"}], "judges": [{"provider": "q"}]},
+           "target": {"remote_url": REMOTE + ".git", "pr": 7}}
+    assert post_mod.check_postable(job, {"status": "accepted"}, "Octo/Widgets", 7) == "job1"
+
+
+def test_second_post_of_same_job_refused(make_bundle, keys, tmp_path):
+    res = make_bundle()
+    go(res.bundle_root, keys, tmp_path, FakeSender())
+    sender = FakeSender()
+    with pytest.raises(PostRefused, match="already"):
+        go(res.bundle_root, keys, tmp_path, sender)
+    assert sender.calls == []
+
+
+def test_approval_callback_approves_only_the_shown_post():
+    cb = make_approval_callback("octo/widgets", 7, "text", "yes")
+    ok = {"owner": "octo", "repo": "widgets", "number": 7, "body": "text"}
+    assert cb(post_mod.POST_TOOL, ok, "a") is True
+    assert cb(post_mod.POST_TOOL, {**ok, "body": "other"}, "a") is False
+    assert cb(post_mod.POST_TOOL, {**ok, "number": 8}, "a") is False
+    assert cb("github.merge_pr", ok, "a") is False
+    assert make_approval_callback("octo/widgets", 7, "text", "no")(post_mod.POST_TOOL, ok, "a") is False
+
+
+# -- verify: kind "post" -------------------------------------------------------------------
+
+def _reseal_post(rec: Path, priv: bytes, changes):
+    from test_verify_judging import reseal
+    reseal(rec, priv, changes)
+
+
+@pytest.fixture
+def record(make_bundle, keys, tmp_path):
+    outcome, _ = go(make_bundle().bundle_root, keys, tmp_path, FakeSender())
+    return outcome.record_dir
+
+
+def test_post_record_fails_when_body_edited(record, keys):
+    _reseal_post(record, keys[0], {"body.md": b"something else"})
+    rep = verify_bundle(record, keys[1])
+    assert not rep.ok and any(f.stage == "post" for f in rep.failures)
+
+
+def test_post_record_fails_when_approval_not_yes(record, keys):
+    data = json.loads((record / "post.json").read_text(encoding="utf-8"))
+    data["approval"]["typed"] = "y"
+    from hallmarked.canon import canonical_json
+    _reseal_post(record, keys[0], {"post.json": canonical_json(data)})
+    rep = verify_bundle(record, keys[1])
+    assert not rep.ok and any(f.stage == "post" for f in rep.failures)
+
+
+def test_post_record_fails_when_job_and_post_disagree(record, keys):
+    data = json.loads((record / "post.json").read_text(encoding="utf-8"))
+    data["pr"] = 99
+    from hallmarked.canon import canonical_json
+    _reseal_post(record, keys[0], {"post.json": canonical_json(data)})
+    rep = verify_bundle(record, keys[1])
+    assert not rep.ok and any(f.stage == "post" for f in rep.failures)
+
+
+def test_post_record_fails_with_extra_file(record, keys):
+    _reseal_post(record, keys[0], {"extra.txt": b"x"})
+    rep = verify_bundle(record, keys[1])
+    assert not rep.ok and any(f.stage == "post" for f in rep.failures)
+
+
+# -- CLI -----------------------------------------------------------------------------------
+
+@pytest.fixture
+def cli_env(tmp_path):
+    kd = tmp_path / "keys"
+    key, pub = write_keypair(kd)
+    return key, pub, load_key(key)
+
+
+@pytest.fixture
+def cli_bundle(tmp_path, make_repo, stub_worker, cli_env):
+    key, pub, priv = cli_env
+    repo, base, head = make_repo(BASE, HEAD)
+    msgs = tmp_path / "m"
+    msgs.mkdir()
+
+    def put(n, t):
+        p = msgs / n
+        p.write_text(t, encoding="utf-8")
+        return [p]
+
+    files = {"w1": put("w1", review_json(A)), "w2": put("w2", review_json(A2)),
+             **{f"{j}.{w}.attempt1.chunk0": put(f"{j}{w}", verdict_json({0: "uphold"})) for j in ("j1", "j2") for w in ("w1", "w2")}}
+    ros = Roster(workers=[WorkerSpec(id="w1", provider="prov-a", model="m1"), WorkerSpec(id="w2", provider="prov-b", model="m2")],
+                 judges=[WorkerSpec(id="j1", provider="prov-a", model="m3"), WorkerSpec(id="j2", provider="prov-b", model="m4")])
+    res = run_job(tmp_path / "cjob", GitSnapshot(repo, base, head), ros, RUBRIC_DIR, Budgets(), private_key=priv,
+                  message_files=files, target=TARGET)
+    assert res.status == "accepted"
+    return res
+
+
+def cli_args(cli_env, bundle, tmp_path, *extra):
+    key, pub, _ = cli_env
+    return ["post", str(bundle), "--post-repo", "octo/widgets", "--pr", "7", "--public-key", str(pub),
+            "--key", str(key), "--posts-dir", str(tmp_path / "posts"), *extra]
+
+
+@pytest.fixture
+def fake_sender(monkeypatch):
+    s = FakeSender()
+    monkeypatch.setattr(post_mod, "openminion_sender", s)
+    return s
+
+
+def test_cli_approved(cli_env, cli_bundle, tmp_path, monkeypatch, fake_sender):
+    monkeypatch.setattr(cli_mod, "_has_terminal", lambda: True)
+    res = runner.invoke(app, cli_args(cli_env, cli_bundle.bundle_root, tmp_path), input="yes\n")
+    assert res.exit_code == 0, res.output
+    assert len(fake_sender.calls) == 1
+    assert "octo/widgets" in res.output and "#7" in res.output
+    rec = tmp_path / "posts" / cli_bundle.bundle_root.parent.name
+    assert verify_bundle(rec, load_key(cli_env[1])).ok
+
+
+@pytest.mark.parametrize("tty,answer,extra", [(False, "yes\n", []), (True, "no\n", []), (True, "", []),
+                                              (True, "yes\n", ["--pr", "8"])])
+def test_cli_refusals_exit_2_and_send_nothing(cli_env, cli_bundle, tmp_path, monkeypatch, fake_sender, tty, answer, extra):
+    monkeypatch.setattr(cli_mod, "_has_terminal", lambda: tty)
+    args = cli_args(cli_env, cli_bundle.bundle_root, tmp_path)
+    if extra:
+        args[args.index("--pr") + 1] = extra[1]
+    res = runner.invoke(app, args, input=answer)
+    assert res.exit_code == 2, res.output
+    assert fake_sender.calls == []
+    assert not (tmp_path / "posts").exists()
+
+
+def test_cli_other_repo_exit_2(cli_env, cli_bundle, tmp_path, monkeypatch, fake_sender):
+    monkeypatch.setattr(cli_mod, "_has_terminal", lambda: True)
+    args = cli_args(cli_env, cli_bundle.bundle_root, tmp_path)
+    args[args.index("--post-repo") + 1] = "octo/other"
+    res = runner.invoke(app, args, input="yes\n")
+    assert res.exit_code == 2 and fake_sender.calls == []

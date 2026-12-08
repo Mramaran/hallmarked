@@ -1,4 +1,4 @@
-"""Command line interface: keygen, check, review, triage, canary, probe, verify, report, mcp serve."""
+"""Command line interface: keygen, check, review, triage, canary, probe, verify, post, report, mcp serve."""
 from __future__ import annotations
 
 import json
@@ -18,6 +18,7 @@ from hallmarked.judging import HUMAN_DECISIONS
 from hallmarked.lessons import build as build_lessons, memory_providers as probed_memory_providers
 from hallmarked.canon import canonical_json
 from hallmarked.models import FindingStatus, parse_review
+from hallmarked import post as post_mod
 from hallmarked.orchestrator import Budgets, run_job
 from hallmarked.reputation import format_report, reputation, scan_bundles
 from hallmarked.roster import check_roster, load_roster
@@ -737,6 +738,41 @@ def verify(
         for fl in report.failures:
             typer.echo(f"{fl.stage}  {fl.record}  {_one_line(fl.detail)}")
     raise typer.Exit(0 if report.ok else 1)
+
+
+@app.command()
+def post(
+    bundle: Path = typer.Argument(..., help="Accepted, verified code-review bundle folder."),
+    post_repo: str = typer.Option(..., "--post-repo", help="OWNER/REPO you allow posting to."),
+    pr: int = typer.Option(..., "--pr", help="Pull request number; must match the bundle's target."),
+    public_key: Path = typer.Option(..., "--public-key", help="Pinned public key file."),
+    key: Path = typer.Option(..., "--key", help="Private key that signs the post record (must match --public-key)."),
+    posts_dir: Path = typer.Option(Path("posts"), "--posts-dir", help="Where posts/<job>/ records are written."),
+) -> None:
+    """Post a verified review to its PR after you type yes. Refused (exit 2, nothing sent) without a
+    terminal, for offline, canary or non-accepted jobs, another repo or PR, or an unverified bundle."""
+    try:
+        public_raw, private_raw = load_key(public_key), load_key(key)
+    except (OSError, ValueError) as e:
+        raise _die(f"cannot read key: {e}")
+    try:
+        outcome = post_mod.run_post(bundle, post_repo, pr, public_raw, private_raw, posts_dir,
+                                    has_tty=_has_terminal(), read=input, write=typer.echo,
+                                    sender=post_mod.openminion_sender)
+    except post_mod.PostRefused as e:
+        raise _die(f"refused: {_one_line(str(e))}")
+    except OSError as e:
+        raise _die(f"cannot write the post record: {_one_line(str(e))} (the comment may already have been sent)")
+    ok = outcome.result.get("ok")
+    typer.echo(f"post record: {outcome.record_dir}")
+    if ok is True:
+        typer.echo("posted")
+        raise typer.Exit(0)
+    if ok is False:
+        typer.echo(f"post failed: {_one_line(str(outcome.result.get('error', '')))}", err=True)
+        raise typer.Exit(1)
+    typer.echo("sent, but the result is unconfirmed: check the PR")
+    raise typer.Exit(0)
 
 
 @app.command()
