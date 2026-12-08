@@ -13,7 +13,29 @@ What this repository does today: it checks a review file against a local git rep
 | Judging (two judges, second opinion, human gate, merged final review) | implemented, offline only (echo); not yet run live |
 | Canaries (worker, clean, judge) | implemented, offline only (echo); not yet run live |
 | Reputation report | implemented, offline only (echo); not yet run live |
-| Building-block roles (skills, memory fallback, scheduled canaries, MCP) | implemented, offline only (echo); see [Building blocks](#building-blocks) |
+| Issue triage (`triage`) | implemented, offline only (echo and a recorded snapshot); not yet run live |
+| Approval-gated `post` | implemented, tested only against a replaced GitHub call; not yet run live |
+| Notes (`notes`: `BUILDING_BLOCKS_TESTED.md`, `WHAT_WE_LEARNED.md`) | implemented, offline only (echo bundles); not yet run live |
+
+Building blocks (OpenMinion 0.1.25), one row each. The role column is what Hallmarked does; a fallback is a recorded route, never shown as the block working. Details and code links: [docs/SDK_WORKFLOW.md](docs/SDK_WORKFLOW.md). Every live column reads `not yet run live`: the probes have only run on the offline `echo` provider. The offline column is from one local `hallmarked probe --allow-echo` run with `rosters/example.yaml` (2026-12-08); no probe bundle is committed yet.
+
+| Block | Role in Hallmarked | Offline (echo) | Live |
+|---|---|---|---|
+| Execution | each reviewer and judge turn is `Agent.run` in its own process | worked (offline) | not yet run live |
+| Models | roster across providers | none to test offline | not yet run live |
+| Tools | read-only snapshot tools for reviewers | probe not run offline (needs a live provider) | not yet run live |
+| Structured output | own strict parser on `result.text`; `output_type` only probed | worked with workaround (offline) | not yet run live |
+| Permissions | `post` through `approval_callback` with a typed `yes` | probe not run offline (needs a live provider); `post` tested with a fake GitHub call | not yet run live |
+| Sessions | one session id per worker per job | worked (offline; content carry-over not checked) | not yet run live |
+| Skills | rubric `SKILL.md` ingested, admitted, named in the message | worked with workaround (offline) | not yet run live |
+| Memory | fallback: lessons file (a pinned memory block did not reach a turn in plan 0) | probe failed (offline), fallback used | not yet run live |
+| Tasks | fallback: printed crontab line (or `openminion cron create` when a daemon runs) | worked with workaround (offline) | not yet run live |
+| MCP | entry-point registrar behind `openminion mcp serve`; tools `openminion.tool.plugin.hallmarked.*` | worked with workaround (offline) | not yet run live |
+| Delegation | probe only | worked with workaround (offline) | not yet run live |
+| Daemon / HTTP | probe only | not run (no daemon) | not yet run live |
+| Diagnostics | `doctor --check-turn` preflight stored in every bundle | worked (offline) | not yet run live |
+
+The live phase is written down step by step in [docs/LIVE_RUNBOOK.md](docs/LIVE_RUNBOOK.md); results go into `docs/BUILDING_BLOCKS_TESTED.md` and `docs/WHAT_WE_LEARNED.md` only through `hallmarked notes`.
 
 The model-free core is the part that has been exercised end to end: you give it a review (a JSON file) and a git repository, it checks every finding against the code, writes a signed bundle, and `verify` re-checks that bundle offline. It makes no network calls and calls no model.
 
