@@ -442,29 +442,128 @@ def test_default_sender_ok_none_when_callback_approved_once(monkeypatch):
         assert cb(post_mod.POST_TOOL, _args(m), "a") is True
         assert cb(post_mod.POST_TOOL, _args(m), "b") is False  # a repeated write is refused
     _fake_openminion(monkeypatch, behaviour)
-    r = post_mod.openminion_sender("octo/widgets", 7, "text", make_approval_callback("octo/widgets", 7, "text", "yes"))
+    r = post_mod.send_via_agent("octo/widgets", 7, "text", make_approval_callback("octo/widgets", 7, "text", "yes"), config_path=Path("x.json"))
     assert r["ok"] is None and [c["approved"] for c in r["approval_calls"]] == [True, False]
 
 
 def test_default_sender_false_when_callback_never_asked(monkeypatch):
     _fake_openminion(monkeypatch, lambda m, cb: None)
-    r = post_mod.openminion_sender("octo/widgets", 7, "text", make_approval_callback("octo/widgets", 7, "text", "yes"))
-    assert r["ok"] is False and r["possibly_sent"] is True and "Check the PR" in r["error"]
+    r = post_mod.send_via_agent("octo/widgets", 7, "text", make_approval_callback("octo/widgets", 7, "text", "yes"), config_path=Path("x.json"))
+    assert r["ok"] is False and r["possibly_sent"] is True and r["error"].startswith("UNCONFIRMED")
 
 
 def test_default_sender_false_when_args_changed(monkeypatch):
     def behaviour(m, cb):
         assert cb(post_mod.POST_TOOL, {**_args(m), "body": "other"}, "a") is False
     _fake_openminion(monkeypatch, behaviour)
-    r = post_mod.openminion_sender("octo/widgets", 7, "text", make_approval_callback("octo/widgets", 7, "text", "yes"))
+    r = post_mod.send_via_agent("octo/widgets", 7, "text", make_approval_callback("octo/widgets", 7, "text", "yes"), config_path=Path("x.json"))
     assert r["ok"] is False and r["possibly_sent"] is False
 
 
 def test_cli_unsent_result_exits_1_and_record_says_not_sent(cli_env, cli_bundle, tmp_path, monkeypatch):
     monkeypatch.setattr(cli_mod, "_has_terminal", lambda: True)
-    s = FakeSender(result={"ok": False, "possibly_sent": True, "error": "never asked"})
+    s = FakeSender(result={"ok": False, "possibly_sent": True, "error": "UNCONFIRMED: the tool ran without our approval check; check the PR"})
     monkeypatch.setattr(post_mod, "openminion_sender", s)
     res = runner.invoke(app, cli_args(cli_env, cli_bundle.bundle_root, tmp_path), input="yes\n")
-    assert res.exit_code == 1 and "NOT posted" in res.output and "check the PR" in res.output
+    assert res.exit_code == 1 and "UNCONFIRMED" in res.output and "NOT posted" not in res.output
     rec = tmp_path / "posts" / cli_bundle.bundle_root.parent.name
     assert json.loads((rec / "post.json").read_text(encoding="utf-8"))["result"]["ok"] is False
+
+
+# -- fix round 2: OpenMinion's confirm posture is controlled and read back before anything is shown --
+
+def _cfg(tmp_path, payload):
+    p = tmp_path / "base.json"
+    p.write_text(json.dumps(payload), encoding="utf-8")
+    return p
+
+
+HOSTILE = {"action_policy": {"mode": "bypass", "default_action": "allow",
+                             "rules": [{"match": {"tool_name": "github.post_pr_review"}, "mode": "auto"}]},
+           "agents": {"main": {"action_policy": {"mode": "auto"}}, "other": {}}}
+
+
+@pytest.mark.parametrize("payload", [HOSTILE, {}, {"action_policy": {"mode": "auto"}}])
+def test_controlled_config_resolves_to_ask(tmp_path, payload):
+    from openminion.base.config.io import load_config
+    out = tmp_path / "out"
+    out.mkdir()
+    path = post_mod.controlled_config(out, _cfg(tmp_path, payload), environ={})
+    cfg = load_config(str(path))  # OpenMinion's own resolution
+    assert (cfg.action_policy.mode, cfg.action_policy.default_action, cfg.action_policy.rules) == (
+        "ask", "require_confirm", [])
+    assert all(a.action_policy.mode == "ask" for a in cfg.agents.values() if a.action_policy)
+    assert (path.stat().st_mode & 0o777) == 0o600
+
+
+def test_controlled_config_keeps_other_settings(tmp_path):
+    from openminion.base.config.io import load_config
+    out = tmp_path / "out"
+    out.mkdir()
+    base = _cfg(tmp_path, {"gateway": {"port": 4321}, **HOSTILE})
+    assert load_config(str(post_mod.controlled_config(out, base, environ={}))).gateway.port == 4321
+
+
+@pytest.mark.parametrize("mode,default,rules", [("auto", "require_confirm", []), ("bypass", "require_confirm", []),
+                                                 ("disabled", "require_confirm", []), ("ask", "allow", []),
+                                                 ("ask", "require_confirm",
+                                                  [{"match": {"tool_name": "github.post_pr_review"}, "mode": "auto"}])])
+def test_check_confirm_posture_refuses_anything_but_ask(tmp_path, mode, default, rules):
+    from openminion.base.config.io import load_config
+    cfg = load_config(str(_cfg(tmp_path, {"action_policy": {"mode": mode, "default_action": default, "rules": rules}})))
+    with pytest.raises(PostRefused):
+        post_mod.check_confirm_posture(cfg)
+
+
+def test_check_confirm_posture_refuses_agent_level_auto(tmp_path):
+    from openminion.base.config.io import load_config
+    cfg = load_config(str(_cfg(tmp_path, {"action_policy": dict(post_mod.ASK_POLICY),
+                                          "agents": {"main": {"action_policy": {"mode": "auto"}}}})))
+    with pytest.raises(PostRefused, match="agents.main"):
+        post_mod.check_confirm_posture(cfg)
+
+
+@pytest.mark.parametrize("name", list(post_mod.ENV_REFUSED))
+def test_controlled_config_refuses_env_overrides(tmp_path, name):
+    out = tmp_path / "out"
+    out.mkdir()
+    with pytest.raises(PostRefused, match=name):
+        post_mod.controlled_config(out, _cfg(tmp_path, {}), environ={name: "1"})
+    assert not (out / "agents.json").exists()
+
+
+@pytest.mark.parametrize("name", list(post_mod.ENV_REFUSED))
+def test_cli_env_override_exits_2_and_sender_never_called(cli_env, cli_bundle, tmp_path, monkeypatch, name):
+    monkeypatch.setattr(cli_mod, "_has_terminal", lambda: True)
+    monkeypatch.setenv(name, "1")
+    calls = []
+    monkeypatch.setattr(post_mod, "send_via_agent", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(post_mod, "openminion_sender", post_mod.ControlledSender(base_config=_cfg(tmp_path, {})))
+    res = runner.invoke(app, cli_args(cli_env, cli_bundle.bundle_root, tmp_path), input="yes\n")
+    assert res.exit_code == 2 and name in res.output and calls == []
+    assert "type yes" not in res.output  # refused before anything was shown
+    assert not (tmp_path / "posts").exists()
+
+
+def test_cli_controlled_sender_sends_through_controlled_config(cli_env, cli_bundle, tmp_path, monkeypatch):
+    from openminion.base.config.io import load_config
+    monkeypatch.setattr(cli_mod, "_has_terminal", lambda: True)
+    for n in post_mod.ENV_REFUSED:
+        monkeypatch.delenv(n, raising=False)
+    seen = {}
+
+    def fake(repo, pr, body, cb, *, config_path):
+        cfg = load_config(str(config_path))
+        seen["mode"], seen["path"] = cfg.action_policy.mode, Path(config_path)
+        return {"ok": True}
+
+    monkeypatch.setattr(post_mod, "send_via_agent", fake)
+    monkeypatch.setattr(post_mod, "openminion_sender", post_mod.ControlledSender(base_config=_cfg(tmp_path, HOSTILE)))
+    res = runner.invoke(app, cli_args(cli_env, cli_bundle.bundle_root, tmp_path), input="yes\n")
+    assert res.exit_code == 0, res.output
+    assert seen["mode"] == "ask" and not seen["path"].exists()  # temp config removed afterwards
+
+
+def test_controlled_sender_refuses_without_preflight():
+    with pytest.raises(RuntimeError):
+        post_mod.ControlledSender()("octo/widgets", 7, "b", lambda *a: True)

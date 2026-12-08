@@ -769,9 +769,10 @@ def post(
         typer.echo("posted")
         raise typer.Exit(0)
     if ok is False:
-        typer.echo(f"NOT posted: {_one_line(str(outcome.result.get('error', '')))}", err=True)
         if outcome.result.get("possibly_sent"):
-            typer.echo("warning: the comment may have been posted anyway; check the PR", err=True)
+            typer.echo(_one_line(str(outcome.result.get("error", ""))), err=True)  # UNCONFIRMED: ...
+        else:
+            typer.echo(f"NOT posted: {_one_line(str(outcome.result.get('error', '')))}", err=True)
         raise typer.Exit(1)
     typer.echo("sent, but the result is unconfirmed: check the PR")
     raise typer.Exit(0)

@@ -7,7 +7,11 @@ original bundle is only read."""
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import tempfile
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -125,13 +129,74 @@ def make_approval_callback(repo: str, pr: int, body: str, typed: str) -> OneShot
     return OneShotApproval(repo, pr, body, typed)
 
 
-def openminion_sender(repo: str, pr: int, body: str, approval_callback: ApprovalCallback) -> dict:
-    """Default sender: OpenMinion's `github.post_pr_review` through an Agent whose run takes the
-    approval callback. The model is only told to make that one call; the callback refuses other
-    arguments and any second call. Agent.run does not expose the tool result, so a run whose
-    callback approved the call reports ok None (unconfirmed). A run where the callback never approved
-    reports ok False; if it was never even asked, OpenMinion's permission mode let a write through
-    unconfirmed, so `possibly_sent` is True and the PR must be checked."""
+ENV_REFUSED = ("OPENMINION_DISABLE_SECURITY_POLICY", "OPENMINION_POLICY_PATH")  # api/runtime.py:31-39; tools/constants.py:2
+ASK_POLICY = {"mode": "ask", "default_action": "require_confirm", "allow_read_only_without_prompt": True, "rules": []}
+
+
+def check_confirm_posture(config: Any) -> None:
+    """Refuses unless OpenMinion's own loaded config (the global action policy and every agent
+    profile's) positively asks: mode ask (-> policy mode `enforce`), default_action require_confirm
+    and no per-tool rules. Anything else (auto, bypass, disabled, an allow default, a rule) is refused."""
+    from openminion.base.config.action_policy import map_action_policy_mode
+
+    policies = [("action_policy", getattr(config, "action_policy", None))]
+    policies += [(f"agents.{k}.action_policy", getattr(v, "action_policy", None))
+                 for k, v in (getattr(config, "agents", None) or {}).items()]
+    for where, pol in policies:
+        if pol is None:
+            if where == "action_policy":
+                raise PostRefused("OpenMinion config has no action_policy; cannot establish that it asks")
+            continue  # a profile without its own policy inherits the global one
+        mode = str(getattr(pol, "mode", "")).strip().lower()
+        if mode != "ask" or map_action_policy_mode(mode) != "enforce":
+            raise PostRefused(f"OpenMinion {where}.mode is {mode!r}, not 'ask': it could post without our approval")
+        if str(getattr(pol, "default_action", "")).strip().lower() != "require_confirm" or getattr(pol, "rules", None):
+            raise PostRefused(f"OpenMinion {where} has an allow default or per-tool rules; refusing")
+
+
+def controlled_config(out_dir: Path, base_config: Path | None = None,
+                      environ: dict[str, str] | None = None) -> Path:
+    """Writes <out_dir>/agents.json: the user's OpenMinion config (providers, models) with the global
+    and every agent's action_policy forced to ask, reads it back through OpenMinion's own loader and
+    checks the result. Refuses first when an environment variable that disables policy is set
+    (checked on the raw environment and through OpenMinion's EnvironmentConfig, which merges its sources)."""
+    from openminion.base.config.env import EnvironmentConfig
+    from openminion.base.config.io import load_config, resolve_config_path
+
+    env = dict(os.environ if environ is None else environ)
+    merged = EnvironmentConfig.from_sources(process_env=env)
+    for name in ENV_REFUSED:
+        if env.get(name, "").strip() or merged.has(name):
+            raise PostRefused(f"{name} is set; it can switch off OpenMinion's confirmation. Unset it to post")
+    try:
+        src = Path(base_config) if base_config is not None else resolve_config_path(None)
+        payload = json.loads(src.read_text(encoding="utf-8")) if src.is_file() else {}
+        if not isinstance(payload, dict):
+            raise ValueError("config is not a JSON object")
+        payload["action_policy"] = dict(ASK_POLICY, rules=[])
+        if isinstance(payload.get("agents"), dict):
+            for agent in payload["agents"].values():
+                if isinstance(agent, dict):
+                    agent["action_policy"] = dict(ASK_POLICY, rules=[])
+        out = Path(out_dir) / "agents.json"
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        check_confirm_posture(load_config(str(out)))
+    except PostRefused:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise PostRefused(f"cannot establish OpenMinion's confirm posture: {type(e).__name__}: {e}") from e
+    return out
+
+
+def send_via_agent(repo: str, pr: int, body: str, approval_callback: ApprovalCallback, *,
+                   config_path: Path) -> dict:
+    """OpenMinion's `github.post_pr_review` through an Agent built on `config_path` (a controlled
+    config) with a fresh session id (no stored per-session policy override). The model is only told
+    to make that one call; the callback refuses other arguments and any second call. Agent.run does
+    not expose the tool result, so a run whose callback approved reports ok None (unconfirmed). If the
+    callback never approved, ok is False; if it was never even asked, `possibly_sent` is True."""
     from openminion import Agent  # lazy: importing openminion is slow
 
     owner, name = repo.split("/", 1)
@@ -144,7 +209,8 @@ def openminion_sender(repo: str, pr: int, body: str, approval_callback: Approval
 
     agent = Agent(instructions=f"Call the tool {POST_TOOL} exactly once with the arguments you are given. "
                                 "Do not change them and do not call any other tool.",
-                  tools=[POST_TOOL], forced_tools=[POST_TOOL])
+                  tools=[POST_TOOL], forced_tools=[POST_TOOL], config_path=str(config_path),
+                  session_id=f"hallmarked-post-{uuid.uuid4().hex}")
     try:
         message = json.dumps({"owner": owner, "repo": name, "number": pr, "event": "COMMENT", "body": body})
         res = agent.run(message, approval_callback=recording)
@@ -156,10 +222,42 @@ def openminion_sender(repo: str, pr: int, body: str, approval_callback: Approval
         return {**out, "ok": None}
     if not calls:
         return {**out, "ok": False, "possibly_sent": True,
-                "error": "OpenMinion never asked for approval, so the shown repo, PR and body were not checked; "
-                         "its permission mode may have let the write through. Check the PR."}
+                "error": "UNCONFIRMED: the tool ran without our approval check; check the PR"}
     return {**out, "ok": False, "possibly_sent": False,
             "error": "the approval callback refused every call (arguments differed from what was shown)"}
+
+
+class ControlledSender:
+    """The default sender. `preflight()` (called by run_post before anything is shown) builds a
+    controlled OpenMinion config in a private temp folder and refuses if it cannot establish that
+    OpenMinion asks; `close()` removes the folder."""
+
+    def __init__(self, base_config: Path | None = None, environ: dict[str, str] | None = None):
+        self._base, self._environ = base_config, environ
+        self._dir: Path | None = None
+        self._config: Path | None = None
+
+    def preflight(self) -> None:
+        self.close()
+        self._dir = Path(tempfile.mkdtemp(prefix="hallmarked-post-"))
+        try:
+            self._config = controlled_config(self._dir, self._base, self._environ)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self._dir is not None:
+            shutil.rmtree(self._dir, ignore_errors=True)
+        self._dir = self._config = None
+
+    def __call__(self, repo: str, pr: int, body: str, approval_callback: ApprovalCallback) -> dict:
+        if self._config is None:
+            raise RuntimeError("preflight() must succeed before sending")
+        return send_via_agent(repo, pr, body, approval_callback, config_path=self._config)
+
+
+openminion_sender: PrReviewSender = ControlledSender()
 
 
 def _verify_line(report: Any) -> tuple[bool, str]:
@@ -168,7 +266,7 @@ def _verify_line(report: Any) -> tuple[bool, str]:
     return ok, detail
 
 
-def run_post(bundle: Path, post_repo: str, pr: int, public_raw: bytes, private_raw: bytes,
+def _run_post(bundle: Path, post_repo: str, pr: int, public_raw: bytes, private_raw: bytes,
              posts_dir: Path, *, has_tty: bool, read: Callable[[str], str], write: Callable[[str], None],
              sender: PrReviewSender, verifier: Callable[..., Any] = verify_bundle,
              clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> PostOutcome:
@@ -202,6 +300,9 @@ def run_post(bundle: Path, post_repo: str, pr: int, public_raw: bytes, private_r
     record_dir = Path(posts_dir) / job_id
     if record_dir.exists():
         raise PostRefused(f"{record_dir} already exists: this job was already posted (or a record is in the way)")
+    preflight = getattr(sender, "preflight", None)
+    if callable(preflight):
+        preflight()  # PostRefused here: OpenMinion could post without asking; nothing was shown or sent
 
     write(f"repo:    {post_repo}")
     write(f"pull:    #{pr}")
@@ -237,3 +338,14 @@ def run_post(bundle: Path, post_repo: str, pr: int, public_raw: bytes, private_r
                     kind="post")
     writer.close(private_raw)
     return PostOutcome(record_dir=record_dir, result=sent, body=body)
+
+
+def run_post(*args: Any, **kwargs: Any) -> PostOutcome:
+    """_run_post, then the sender's close() (its temp config folder) whatever happened."""
+    sender = kwargs.get("sender")
+    try:
+        return _run_post(*args, **kwargs)
+    finally:
+        close = getattr(sender, "close", None)
+        if callable(close):
+            close()
