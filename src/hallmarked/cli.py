@@ -1,4 +1,4 @@
-"""Command line interface: keygen, check, review, triage, canary, probe, verify, post, report, mcp serve."""
+"""Command line interface: keygen, check, review, triage, canary, probe, verify, post, report, notes, mcp serve."""
 from __future__ import annotations
 
 import json
@@ -810,6 +810,50 @@ def report(
                        "embedded key. Those bundles are listed apart from the main rows.")
         for line in format_report(table):
             typer.echo(line)
+
+
+@app.command()
+def notes(
+    bundles: Path = typer.Option(..., "--bundles", help="Folder holding bundles (searched recursively)."),
+    public_key: Path = typer.Option(..., "--public-key", help="Pinned public key file."),
+    out: Path = typer.Option(..., "--out", help="Folder for BUILDING_BLOCKS_TESTED.md and WHAT_WE_LEARNED.md."),
+    recommendations: Optional[Path] = typer.Option(None, "--recommendations", help="Person-written recommendations "
+                                                   "(default OUT/WHAT_WE_LEARNED.recommendations.md)."),
+) -> None:
+    """Write the hackathon notes from verified bundles only. Every row cites its bundle and carries a
+    row id; each recommendation must cite an existing row with [row:ID]. Exit codes: 0 written, 1 a
+    recommendation cites a missing row or no row (nothing written), 2 usage error."""
+    from hallmarked.notes import assemble_learned, build_notes, check_recommendations
+
+    try:
+        public_raw = load_key(public_key)
+    except (OSError, ValueError) as e:
+        raise _die(f"cannot read public key: {e}")
+    rec_path = recommendations or out / "WHAT_WE_LEARNED.recommendations.md"
+    try:
+        rec_text = rec_path.read_text(encoding="utf-8") if rec_path.is_file() else ""
+    except (OSError, UnicodeDecodeError) as e:
+        raise _die(f"cannot read recommendations {rec_path}: {e}")
+    if recommendations is not None and not rec_path.is_file():
+        raise _die(f"recommendations file not found: {rec_path}")
+    try:
+        result = build_notes(bundles, public_raw)
+    except OSError as e:
+        raise _die(f"cannot scan bundles: {e}")
+    problems = check_recommendations(rec_text, result.row_ids)
+    if problems:
+        for p in problems:
+            typer.echo(p, err=True)
+        typer.echo("nothing written", err=True)
+        raise typer.Exit(1)
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "BUILDING_BLOCKS_TESTED.md").write_bytes(result.building_blocks.encode("utf-8"))
+        (out / "WHAT_WE_LEARNED.md").write_bytes(assemble_learned(result.learned, rec_text).encode("utf-8"))
+    except OSError as e:
+        raise _die(f"cannot write notes: {e}")
+    typer.echo(f"wrote {out / 'BUILDING_BLOCKS_TESTED.md'} and {out / 'WHAT_WE_LEARNED.md'} "
+               f"({len(result.row_ids)} rows, {len(result.excluded)} excluded entries)")
 
 
 mcp_app = typer.Typer(no_args_is_help=True, add_completion=False)
