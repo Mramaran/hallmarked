@@ -31,9 +31,11 @@ def echo(block, name, **kw):
     return _result(block=block, name=name, provider="echo", model="echo", offline=True, **kw)
 
 
-def probe_bundle(root, priv, name, results, job_id=None, declared=()):
+def probe_bundle(root, priv, name, results, job_id=None, declared=(), created_at=None):
     job = {"id": job_id or name, "kind": "probe", "checks_version": CHECKS_VERSION, "offline": False,
            "probes": [{"block": b, "name": n, "needs_live": False} for b, n in declared]}
+    if created_at is not None:
+        job["created_at"] = created_at
     w = BundleWriter(root / name, job)
     for r in results:
         w.add_json(f"probes/{r['block']}.{r['name']}.{r['provider']}.json", r, kind="probe_result")
@@ -73,7 +75,7 @@ def test_live_cell_has_status_reason_and_bundle_path(judged_live, scan_root):
 
 def test_offline_probe_never_fills_a_live_cell(judged_live, scan_root):
     _, pub, priv = judged_live
-    probe_bundle(scan_root, priv, "pb-echo", [echo("skills", "load")], declared=[("skills", "load")])
+    probe_bundle(scan_root, priv, "pb-offline", [echo("skills", "load")], declared=[("skills", "load")])
     n = notes_for(scan_root, pub)
     matrix = n.building_blocks.split("## Roles in real jobs")[0]
     assert "No live probe results" in matrix and "echo" not in matrix.split("## Matrix")[1]
@@ -82,7 +84,7 @@ def test_offline_probe_never_fills_a_live_cell(judged_live, scan_root):
     off = n.building_blocks.split("## Offline (echo) results")[1].split("## Not run")[0]
     assert "worked (offline)" in off
     assert "never run against a live provider" in n.building_blocks.split("## Not run")[1]
-    assert any("offline results" in e.reason and e.path == "pb-echo" for e in n.excluded)
+    assert any("offline results" in e.reason and e.path == "pb-offline" for e in n.excluded)
 
 
 def test_mixed_bundle_keeps_echo_out_of_live_provider_columns(judged_live, scan_root):
@@ -103,14 +105,53 @@ def test_not_run_is_not_shown_as_tested(judged_live, scan_root):
     assert "no daemon in test" in nr and row_id("notrun", "daemon", "start", "prov-a") in n.row_ids
 
 
-def test_latest_bundle_per_provider_wins(judged_live, scan_root):
+def test_newest_by_created_at_wins_even_when_names_sort_wrongly(judged_live, scan_root):
     _, pub, priv = judged_live
-    probe_bundle(scan_root, priv, "old", [live("skills", "load", status="failed", reason="old failure")],
-                 job_id="2026-01")
-    probe_bundle(scan_root, priv, "new", [live("skills", "load", reason="")], job_id="2026-02")
+    probe_bundle(scan_root, priv, "probe-run2", [live("skills", "load", status="failed", reason="old failure")],
+                 created_at="2026-12-01T10:00:00Z")
+    probe_bundle(scan_root, priv, "probe-run10", [live("skills", "load", reason="")],
+                 created_at="2026-12-02T10:00:00Z")  # "probe-run10" < "probe-run2" as strings, yet it is newer
     n = notes_for(scan_root, pub)
     matrix = n.building_blocks.split("## Matrix")[1].split("## Roles")[0]
-    assert "`new`" in matrix and "old failure" not in matrix
+    assert "`probe-run10`" in matrix and "old failure" not in matrix
+    sup = [e for e in n.excluded if "superseded" in e.reason]
+    assert [(e.path, e.reason) for e in sup] == [("probe-run2", "superseded by `probe-run10`")]
+    assert "superseded by `probe-run10`" in n.building_blocks.split("## Excluded bundles")[1]
+    assert "created_at" in matrix
+
+
+def test_undated_bundles_sort_first_and_are_said_so(judged_live, scan_root):
+    _, pub, priv = judged_live
+    probe_bundle(scan_root, priv, "zz-undated", [live("skills", "load", status="failed", reason="undated")])
+    probe_bundle(scan_root, priv, "aa-dated", [live("skills", "load")], created_at="2026-12-01T10:00:00Z")
+    n = notes_for(scan_root, pub)
+    matrix = n.building_blocks.split("## Matrix")[1].split("## Roles")[0]
+    line = next(ln for ln in matrix.splitlines() if ln.startswith("| skills.load"))
+    assert "`aa-dated`" in line and "undated" not in line
+    assert "Probe bundles without `created_at` (ordered first): `zz-undated`." in matrix
+
+
+def test_partial_run_does_not_hide_other_blocks(judged_live, scan_root):
+    _, pub, priv = judged_live
+    probe_bundle(scan_root, priv, "full", [live("skills", "load"), live("memory", "recall", reason="r")],
+                 created_at="2026-12-01T10:00:00Z")
+    probe_bundle(scan_root, priv, "only-skills", [live("skills", "load", status="failed", reason="now broken")],
+                 created_at="2026-12-02T10:00:00Z")
+    n = notes_for(scan_root, pub)
+    assert row_id("probe", "memory", "recall", "prov-a") in n.row_ids
+    matrix = n.building_blocks.split("## Matrix")[1].split("## Roles")[0]
+    assert "`full`" in matrix and "now broken" in matrix  # memory from the older bundle, skills from the newer
+    assert [(e.path, e.reason) for e in n.excluded if "superseded" in e.reason] == [
+        ("full", "partly superseded by `only-skills`")]
+
+
+def test_created_at_is_written_and_verify_checks_it(judged_live, scan_root):
+    from hallmarked.verify import verify_bundle
+    _, pub, priv = judged_live
+    good = probe_bundle(scan_root, priv, "ok", [live("skills", "load")], created_at="2026-12-01T10:00:00Z")
+    assert verify_bundle(good, pub).ok
+    bad = probe_bundle(scan_root, priv, "bad", [live("skills", "load")], created_at="yesterday")
+    assert any(f.stage == "probes" and "created_at" in f.detail for f in verify_bundle(bad, pub).failures)
 
 
 def test_unverifiable_bundle_is_excluded_and_listed(judged_live, scan_root):
@@ -267,3 +308,68 @@ def test_committed_recommendations_file_is_valid_and_empty():
     from pathlib import Path
     text = (Path(__file__).resolve().parent.parent / "docs" / "WHAT_WE_LEARNED.recommendations.md").read_text()
     assert check_recommendations(text, frozenset()) == []
+
+
+# -- canary, post and triage bundles -----------------------------------------------------------
+
+def _stub_verify(monkeypatch):
+    from hallmarked.verify import VerifyReport
+    ok = lambda p, k=None, allow_unpinned=False: VerifyReport(ok=True, failures=[], signature="pinned", rechecked=0)  # noqa: E731
+    monkeypatch.setattr("hallmarked.reputation.verify_bundle", ok)
+    monkeypatch.setattr("hallmarked.notes.verify_bundle", ok)
+
+
+def test_live_canary_feeds_the_canary_table_and_offline_canary_is_excluded(fast_canary, scan_root, monkeypatch):  # noqa: F811
+    can_root, pub, priv, scores = fast_canary
+    shutil.copytree(can_root, scan_root / "canary-offline")
+    n = notes_for(scan_root, pub)
+    assert [(e.path, e.reason) for e in n.excluded] == [("canary-offline", "offline canary job")]
+    assert "No live canary jobs." in n.learned
+    # live stand-in (the way test_reputation does it): non-echo providers, verify stubbed
+    job = read(can_root, "job.json")
+    job["offline"] = False
+    for m in [*job["roster"]["workers"], *job["roster"]["judges"]]:
+        m["provider"] = "live-stand-in"
+    reseal(can_root, priv, {"job.json": canonical_json(job)})
+    shutil.rmtree(scan_root / "canary-offline")
+    shutil.copytree(can_root, scan_root / "canary-live")
+    _stub_verify(monkeypatch)
+    n = notes_for(scan_root, pub)
+    assert n.excluded == ()
+    section = n.learned.split("## Canary results")[1].split("## Top failure kinds")[0]
+    for j, sc in scores["judges"].items():
+        (rid,) = [r for r in n.row_ids if r.startswith("canary.") and r.endswith(f".{j}.judge")]
+        line = next(ln for ln in section.splitlines() if f"row:{rid}`" in ln)
+        assert f"| {sc['rejected']} | {sc['calls']} |" in line and "`canary-live`" in line
+    assert "live canary" in n.learned.split("## Per-model")[0]
+
+
+def test_post_record_is_listed_with_an_honest_reason(judged_live, scan_root, monkeypatch):
+    _, pub, priv = judged_live
+    w = BundleWriter(scan_root / "post-record", {"id": "p", "kind": "post", "checks_version": CHECKS_VERSION})
+    w.add_json("post.json", {"repo": "o/r"}, kind="post")
+    w.close(priv)
+    _stub_verify(monkeypatch)  # the record's own verify stage is covered in test_post
+    n = notes_for(scan_root, pub)
+    assert [(e.path, e.reason) for e in n.excluded] == [("post-record", "post record, not a review")]
+    assert "offline" not in n.building_blocks.split("## Excluded bundles")[1].split("post record")[0].splitlines()[-1]
+
+
+def test_triage_job_counts_as_a_real_job_under_its_own_rubric(tmp_path, scan_root, monkeypatch):
+    from hallmarked.signing import generate_keypair
+    _, pub = generate_keypair()
+    t = scan_root / "triage-job"
+    for rel, obj in {
+        "job.json": {"id": "t", "kind": "triage", "rubric": {"name": "issue-triage", "version": 1, "kind": "triage"},
+                     "roster": {"workers": [{"id": "w1", "provider": "prov-a", "model": "model-w1"}], "judges": []}},
+        "result.json": {"status": "accepted"},
+        "checks/w1.attempt1.json": {"findings": [{}], "labels": [{}], "duplicates": [], "fabricated": 1,
+                                    "mechanically_acceptable": False}}.items():
+        (t / rel).parent.mkdir(parents=True, exist_ok=True)
+        (t / rel).write_text(json.dumps(obj))
+    _stub_verify(monkeypatch)  # a hand-built directory; a real triage bundle is verified in test_triage
+    n = notes_for(scan_root, pub)
+    rid = row_id("reliability", "model-w1", "issue-triage@1")
+    assert rid in n.row_ids and n.excluded == ()
+    line = next(ln for ln in n.learned.splitlines() if f"row:{rid}`" in ln)
+    assert "50.0%" in line and "`triage-job`" in line  # fabricated share 1 of 2 items

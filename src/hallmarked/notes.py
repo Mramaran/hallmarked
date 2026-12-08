@@ -11,9 +11,11 @@ offline and blocked job bundles are excluded and listed (reputation's rule, not 
 a probe result is live or offline by its own provider (offline == "echo"), never by jobkind, because
 probe bundles have no roster. Offline results sit in their own section and never fill a live cell.
 `not_run` is never shown as tested. A block whose job role fell back (memory -> lessons file) shows
-the fallback in the matrix. "Latest" bundle for a provider is the greatest job id, then path
-(bundles carry no timestamps; the probe command names the job folder). Output is deterministic:
-sorted, no timestamps, no absolute paths.
+the fallback in the matrix. Probe results are ordered by the bundle's job.json `created_at` (UTC), then
+job id, then path; bundles without it sort first. The newest live result per (provider, block, probe)
+wins, so a partial run hides nothing; replaced bundles are listed as superseded. Live canary jobs feed
+only the canary table and the models' canary column; post records are listed and used nowhere; triage
+jobs count as real jobs (reputation's rule). Output is deterministic: sorted, no timestamps, no absolute paths.
 """
 from __future__ import annotations
 
@@ -75,10 +77,12 @@ class ProbeBundle:
     job_id: str
     results: tuple[ProbeResult, ...]
     declared: tuple[tuple[str, str], ...]  # (block, name) from job.json "probes"
+    created_at: str | None = None  # UTC "YYYY-MM-DDTHH:MM:SSZ" from job.json; absent in older bundles
 
     @property
-    def order(self) -> tuple[str, str]:
-        return (self.job_id, self.path)
+    def order(self) -> tuple[str, str, str]:
+        """Oldest first. Bundles without created_at sort before every dated one (then by id, path)."""
+        return (self.created_at or "", self.job_id, self.path)
 
 
 @dataclass(frozen=True)
@@ -93,6 +97,7 @@ class Scan:
     scanned: int = 0
     probe_bundles: list[ProbeBundle] = field(default_factory=list)
     job_facts: list[BundleFacts] = field(default_factory=list)
+    canary_facts: list[BundleFacts] = field(default_factory=list)  # live canary jobs: canary rows only
     excluded: list[Excluded] = field(default_factory=list)
 
 
@@ -107,7 +112,9 @@ def _probe_bundle(root: Path, path: Path, rel: str, job: dict) -> ProbeBundle:
                             if isinstance(p, dict) and isinstance(p.get("block"), str)
                             and isinstance(p.get("name"), str)))
     jid = job.get("id")
-    return ProbeBundle(rel, jid if isinstance(jid, str) else "", results, declared)
+    created = job.get("created_at")
+    return ProbeBundle(rel, jid if isinstance(jid, str) else "", results, declared,
+                       created if isinstance(created, str) else None)
 
 
 def scan(root: Path, public_raw: bytes) -> Scan:
@@ -142,9 +149,17 @@ def scan(root: Path, public_raw: bytes) -> Scan:
                                              f"{n_off} of {len(pb.results)} results are offline (echo); "
                                              "shown only in the offline section"))
             continue
-        facts = _scan_one(root, path, public_raw)
+        if job.get("kind") == "post":  # a record of an approved post, no roster, no review of its own
+            out.excluded.append(Excluded(rel, "post record, not a review",
+                                         "records one approved post of another bundle; feeds no table"))
+            continue
+        facts = _scan_one(root, path, public_raw)  # a triage job counts as a real job, like in `report`
         if facts.counted:
             out.job_facts.append(facts)
+        elif facts.skip_reason == "canary":
+            out.canary_facts.append(facts)
+        elif facts.skip_reason == "offline" and "canary" in job:
+            out.excluded.append(Excluded(rel, "offline canary job", "never counted: no live provider was scored"))
         else:
             why = {"verify": "does not verify against the pinned key", "canary": "canary job",
                    "offline": "offline job", "blocked": "blocked job (no review ran)",
@@ -192,16 +207,39 @@ def _job_roles(root: Path, facts: list[BundleFacts]) -> dict[tuple[str, str, str
     return roles
 
 
-def _latest_per_provider(bundles: list[ProbeBundle]) -> dict[str, tuple[ProbeBundle, dict[tuple[str, str], ProbeResult]]]:
-    best: dict[str, tuple[ProbeBundle, dict[tuple[str, str], ProbeResult]]] = {}
+def _latest_per_cell(bundles: list[ProbeBundle]) -> tuple[
+        dict[str, dict[tuple[str, str], tuple[ProbeBundle, ProbeResult]]], list[Excluded]]:
+    """The newest live result for each (provider, block, probe), so a partial `--only` run never hides
+    other blocks, plus an excluded entry for every bundle that lost live results to a newer one."""
+    winners: dict[str, dict[tuple[str, str], tuple[ProbeBundle, ProbeResult]]] = {}
+    lost: dict[str, dict[str, int]] = {}  # superseded bundle path -> {superseding path: results}
     for pb in sorted(bundles, key=lambda b: b.order):
-        by_provider: dict[str, dict[tuple[str, str], ProbeResult]] = {}
         for r in pb.results:
-            if not _is_offline(r):
-                by_provider.setdefault(r.provider, {})[(r.block, r.name)] = r
-        for provider, cells in by_provider.items():
-            best[provider] = (pb, cells)  # ascending order: the last one wins
-    return best
+            if _is_offline(r):
+                continue
+            cells = winners.setdefault(r.provider, {})
+            old = cells.get((r.block, r.name))
+            if old is not None:
+                by = lost.setdefault(old[0].path, {})
+                by[pb.path] = by.get(pb.path, 0) + 1
+            cells[(r.block, r.name)] = (pb, r)  # ascending order: the last one wins
+    kept: dict[str, int] = {}
+    for cells in winners.values():
+        for pb, _ in cells.values():
+            kept[pb.path] = kept.get(pb.path, 0) + 1
+    out = []
+    for pb in sorted(bundles, key=lambda b: b.order):
+        by = lost.get(pb.path)
+        if not by:
+            continue
+        n_lost, total = sum(by.values()), kept.get(pb.path, 0) + sum(by.values())
+        newer = ", ".join(f"`{x}`" for x in sorted(by))
+        if kept.get(pb.path, 0) == 0:
+            out.append(Excluded(pb.path, f"superseded by {newer}", f"all {total} live result(s) replaced by newer ones"))
+        else:
+            out.append(Excluded(pb.path, f"partly superseded by {newer}",
+                                f"{n_lost} of {total} live result(s) replaced by newer ones; the rest still shown"))
+    return winners, out
 
 
 def _cell_text(r: ProbeResult, bundle: str, rid: str, overlay: str | None) -> str:
@@ -248,13 +286,15 @@ def build_notes(root: Path, public_raw: bytes) -> Notes:
     sc = scan(root, public_raw)
     rows = _Rows()
     roles = _job_roles(root, sc.job_facts)
-    live = _latest_per_provider(sc.probe_bundles)
+    live, superseded = _latest_per_cell(sc.probe_bundles)
+    sc.excluded = sorted([*sc.excluded, *superseded], key=lambda e: (e.path, e.reason))
     providers = sorted(live)
+    undated = sorted(pb.path for pb in sc.probe_bundles if pb.created_at is None)
     declared = {k for pb in sc.probe_bundles for k in pb.declared} | {(r.block, r.name) for pb in sc.probe_bundles
                                                                       for r in pb.results}
     summary = (f"Scanned {sc.scanned} bundle(s) against the pinned public key: {len(sc.probe_bundles)} probe, "
-               f"{len(sc.job_facts)} real job, {len([e for e in sc.excluded if 'offline results' not in e.reason])} "
-               "excluded.")
+               f"{len(sc.job_facts)} real job, {len(sc.canary_facts)} live canary, "
+               f"{len([e for e in sc.excluded if 'offline results' not in e.reason])} excluded.")
 
     # ---- BUILDING_BLOCKS_TESTED.md
     b = ["# Building Blocks Tested", "",
@@ -262,9 +302,13 @@ def build_notes(root: Path, public_raw: bytes) -> Notes:
          "Every row ends in a row id and names the bundle it came from (path relative to the scanned folder).",
          "", summary, "",
          "## Matrix: probe by live provider", "",
-         "Each cell is the result from the latest verified probe bundle for that provider (latest = greatest "
-         "job id, then path). `not run` means the probe was never executed there and is not a test result. "
+         "Each cell is the newest verified result for that probe and provider, so a partial run does not hide "
+         "other probes. Newest = latest `created_at` (UTC, from the probe bundle's job.json), then job id, then path; "
+         "bundles without `created_at` sort before every dated one. Older results that were replaced are listed "
+         "under Excluded bundles. `not run` means the probe was never executed there and is not a test result. "
          "Offline results never appear here."]
+    if undated:
+        b += ["", "Probe bundles without `created_at` (ordered first): " + _paths(undated) + "."]
     if providers:
         probes = sorted(declared)
         header = ["Probe"] + providers
@@ -272,11 +316,11 @@ def build_notes(root: Path, public_raw: bytes) -> Notes:
         for block, name in probes:
             row = [f"{block}.{name}"]
             for p in providers:
-                bundle, cells = live[p]
-                r = cells.get((block, name))
-                if r is None:
-                    row.append(_raw(f"**no result**<br>`{bundle.path}`"))
+                got = live[p].get((block, name))
+                if got is None:
+                    row.append(_raw("**no result**"))
                     continue
+                bundle, r = got
                 rid = rows.add(row_id("probe", block, name, p))
                 row.append(_cell_text(r, bundle.path, rid, _fallback_overlay(roles, block, p)))
             body.append(row)
@@ -313,7 +357,7 @@ def build_notes(root: Path, public_raw: bytes) -> Notes:
           "What was never run, and why. These are not test results."]
     nr: list[list[str]] = []
     for block, name in sorted(declared):
-        have = [p for p in providers if (block, name) in live[p][1]]
+        have = [p for p in providers if (block, name) in live[p]]
         if not providers or not have:
             note = "never run against a live provider"
             if (block, name) in off:
@@ -321,19 +365,18 @@ def build_notes(root: Path, public_raw: bytes) -> Notes:
             nr.append([f"`row:{rows.add(row_id('notrun', block, name, 'live'))}`", f"{block}.{name}", "all live providers",
                        note, "-"])
         for p in providers:
-            bundle, cells = live[p]
-            r = cells.get((block, name))
-            if r is None:
+            got = live[p].get((block, name))
+            if got is None:
                 nr.append([f"`row:{rows.add(row_id('notrun', block, name, p))}`", f"{block}.{name}", p,
-                           "no result recorded in the latest probe bundle", f"`{bundle.path}`"])
-            elif r.status == "not_run":
-                nr.append([f"`row:{rows.add(row_id('notrun', block, name, p))}`", f"{block}.{name}", p, r.reason,
-                           f"`{bundle.path}`"])
+                           "no live result in any verified probe bundle", "-"])
+            elif got[1].status == "not_run":
+                nr.append([f"`row:{rows.add(row_id('notrun', block, name, p))}`", f"{block}.{name}", p, got[1].reason,
+                           f"`{got[0].path}`"])
     b += ([""] + _table(["Row", "Probe", "Provider", "Why", "Bundle"], nr)) if nr else ["", "Nothing."]
     b += [""] + _excluded_section(sc.excluded, rows)
 
     # ---- WHAT_WE_LEARNED.md (generated half)
-    table = reputation(sc.job_facts)
+    table = reputation([*sc.job_facts, *sc.canary_facts])
     model_paths: dict[tuple[str, str], set[str]] = {}
     for f in sc.job_facts:
         for w in f.workers:
@@ -343,17 +386,35 @@ def build_notes(root: Path, public_raw: bytes) -> Notes:
           "generated; the recommendations at the end are written by a person and each cites a row id.",
           "", summary, "", "## Per-model reliability", "",
           "From `report`: first-attempt mechanical pass rate over real jobs only (canary and offline jobs "
-          "excluded). `-` means no data, not zero."]
+          "excluded; triage jobs count as real jobs under their own rubric). The canary column is the model's "
+          "pass rate on live canary jobs (worker / clean / judge), kept apart from real-job numbers. `-` means "
+          "no data, not zero."]
     if table.models:
         w_ += [""] + _table(
             ["Row", "Model", "Rubric", "Jobs", "Reviews", "Pass rate", "Fabricated", "Judge agreement", "Tokens",
-             "Median latency ms", "Bundles"],
+             "Median latency ms", "Canary worker/clean/judge", "Bundles"],
             [[f"`row:{rows.add(row_id('reliability', m['model'], m['rubric']))}`", m["model"], m["rubric"], m["jobs"],
               m["first_attempt_reviews"], _pct(m["first_attempt_pass_rate"]), _pct(m["fabricated_share"]),
               _pct(m["judge_agreement_rate"]), _num(m["tokens"]), _num(m["latency_ms_median"]),
+              " / ".join(_pct(m["canary_pass_rate"][k]) for k in ("worker", "clean", "judge")),
               _raw(_paths(model_paths[(m["model"], m["rubric"])]))] for m in table.models])
     else:
         w_ += ["", "No counted real jobs."]
+
+    w_ += ["", "## Canary results", "",
+           "Planted-defect and bad-judge checks on live canary jobs (offline canaries are excluded and listed). "
+           "Passed / total is per model and worker."]
+    canary_paths: dict[tuple[str, str, str], set[str]] = {}
+    for f in sc.canary_facts:
+        for c in f.canary:
+            canary_paths.setdefault((c.model, c.worker, c.kind), set()).add(f.path)
+    if table.canary:
+        w_ += [""] + _table(["Row", "Model", "Worker", "Kind", "Passed", "Total", "Pass rate", "Bundles"],
+                            [[f"`row:{rows.add(row_id('canary', c['model'], c['worker'], c['kind']))}`", c["model"],
+                              c["worker"], c["kind"], c["passed"], c["total"], _pct(c["pass_rate"]),
+                              _raw(_paths(canary_paths[(c["model"], c["worker"], c["kind"])]))] for c in table.canary])
+    else:
+        w_ += ["", "No live canary jobs."]
 
     fails: dict[tuple[str, str, str, str], set[str]] = {}
     fail_n: dict[tuple[str, str, str, str], int] = {}
@@ -403,8 +464,7 @@ def build_notes(root: Path, public_raw: bytes) -> Notes:
         rid = row_id("workaround", k[0], k[1], k[2], hashlib.sha256(k[3].encode()).hexdigest()[:8])
         wrows.append([f"`row:{rows.add(rid)}`", k[0], f"{k[1]}.{k[2]}", k[3], work_n[k], _raw(_paths(works[k]))])
     for p in providers:
-        bundle, cells = live[p]
-        for (blk, nm), r in sorted(cells.items()):
+        for (blk, nm), (bundle, r) in sorted(live[p].items()):
             if r.status == "worked_with_workaround":
                 wrows.append([f"`row:{rows.add(row_id('probe', blk, nm, p))}`", p, f"{blk}.{nm} (probe)", r.reason, 1,
                               f"`{bundle.path}`"])

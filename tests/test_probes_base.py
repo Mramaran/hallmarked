@@ -233,3 +233,11 @@ def test_probe_returning_garbage_and_env_key_scrubbed(tmp_path, monkeypatch):
     assert env_row["details"]["v"] == "***"
     assert secret not in "".join(f.read_text(errors="replace") for f in bundle.rglob("*") if f.is_file())
     assert verify_bundle(bundle, None, allow_unpinned=True).ok
+
+
+def test_run_probes_records_created_at_utc(tmp_path):
+    import re
+    from probe_dummies import NeedsLive  # not_run for echo: no subprocess is started
+    bundle = run_probes([NeedsLive()], {"echo": tmp_path}, tmp_path / "o", None, allow_echo=True, timeout_s=5)
+    created = json.loads((bundle / "job.json").read_text(encoding="utf-8"))["created_at"]
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", created)

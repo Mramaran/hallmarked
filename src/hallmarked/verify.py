@@ -865,11 +865,20 @@ def _stage_probes(ctx: _Ctx) -> None:
     """A probe bundle holds probes/<block>.<name>.<provider>.json files, each a valid ProbeResult
     whose identity matches its file name, whose status is allowed, and which never claims a
     non-echo provider while offline (nor an echo provider without the offline flag)."""
-    from hallmarked.probes.base import PROBE_FILE_RE, ProbeResult  # probes.base imports bundle, not verify
+    from hallmarked.probes.base import CREATED_AT_FORMAT, PROBE_FILE_RE, ProbeResult  # probes.base imports bundle, not verify
 
     job = _read_json(ctx.root, ctx.walk, "job.json")
     if not isinstance(job, dict):
         return
+    if "created_at" in job:  # optional (older probe bundles lack it); when present it must be a UTC timestamp
+        from datetime import datetime
+        try:
+            if not isinstance(job["created_at"], str):
+                raise ValueError("not a string")
+            datetime.strptime(job["created_at"], CREATED_AT_FORMAT)
+        except ValueError:
+            ctx.fail("probes", "job.json", f"created_at {_short(job['created_at'])} is not a UTC timestamp "
+                                           "like 2026-12-07T10:00:00Z")
     paths = sorted(r for r in ctx.walk.files if r.startswith("probes/"))
     if not paths:
         ctx.fail("probes", "probes/", "probe bundle has no probe results")

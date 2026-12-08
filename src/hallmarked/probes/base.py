@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Literal, Protocol, runtime_checkable
@@ -31,6 +32,7 @@ from hallmarked.findings import FindingsLog, _scrub_leaves, openminion_version, 
 from hallmarked.worker import clean_env
 
 ECHO = "echo"
+CREATED_AT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"  # UTC; probe job.json "created_at", orders probe bundles
 PROBE_STATUSES = ("worked", "worked_with_workaround", "failed", "not_supported", "not_run")
 PROBE_FILE_RE = re.compile(r"probes/([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.json")
 _ID_RE = re.compile(r"[A-Za-z0-9_-]+")
@@ -307,7 +309,8 @@ def run_probes(probes: Iterable[Any], homes: dict[str, Path], out: Path, key: by
            "offline": all(p == ECHO for p in providers), "providers": providers,
            "models": {p: models.get(p, ECHO if p == ECHO else "unknown") for p in providers},
            "probes": [{"block": o.block, "name": o.name, "needs_live": bool(o.needs_live)} for o, _ in loaded],
-           "timeout_s": timeout_s, "openminion_version": openminion_version()}
+           "timeout_s": timeout_s, "openminion_version": openminion_version(),
+           "created_at": datetime.now(timezone.utc).strftime(CREATED_AT_FORMAT)}
     job = {**(job_extra or {}), **job}
     out.mkdir(parents=True, exist_ok=True)
     scratch_root = out / "scratch"
