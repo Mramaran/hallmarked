@@ -76,9 +76,9 @@ Commit: `rosters/live.yaml`, `keys/hallmarked.pub`.
 
 ## 0.5 Commit an offline probe bundle first (before any live spend)
 
-The README's offline column currently rests on one uncommitted local run. Once the project's pinned key
-exists (step 0; use the key you will pin for the submission, never a throwaway), make that run
-verifiable. The roster needs `--allow-echo`, so this makes no model call:
+Done on 2026-12-09: `evidence/probe-offline` is committed and signed by `keys/hallmarked.pub`, and the
+README's offline column cites it. Repeat only to refresh it (same pinned key, never a throwaway).
+The roster needs `--allow-echo`, so this makes no model call:
 
 ```bash
 uv run hallmarked probe --roster rosters/example.yaml --allow-echo --out jobs/probe-offline --key keys/hallmarked.key

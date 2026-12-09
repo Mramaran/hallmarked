@@ -17,9 +17,9 @@ What this repository does today: it checks a review file against a local git rep
 | Approval-gated `post` | implemented, tested only against a replaced GitHub call; not yet run live |
 | Notes (`notes`: `BUILDING_BLOCKS_TESTED.md`, `WHAT_WE_LEARNED.md`) | implemented, offline only (echo bundles); not yet run live |
 
-Building blocks (OpenMinion 0.1.25), one row each. The role column is what Hallmarked does; a fallback is a recorded route, never shown as the block working. Details and code links: [docs/SDK_WORKFLOW.md](docs/SDK_WORKFLOW.md). Every live column reads `not yet run live`: the probes have only run on the offline `echo` provider. The offline column is from one local `hallmarked probe --allow-echo` run with `rosters/example.yaml` (2026-12-08). That run is uncommitted, so these cells are not yet backed by a committed, verifiable bundle; the runbook (step 0.5) commits a signed offline probe bundle under `evidence/` once the project's pinned key exists, and this column will then cite its path.
+Building blocks (OpenMinion 0.1.25), one row each. The role column is what Hallmarked does; a fallback is a recorded route, never shown as the block working. Details and code links: [docs/SDK_WORKFLOW.md](docs/SDK_WORKFLOW.md). Every live column reads `not yet run live`: the probes have only run on the offline `echo` provider. The offline column is from the committed, signed probe bundle [`evidence/probe-offline`](evidence/probe-offline) (`hallmarked probe --allow-echo` with `rosters/example.yaml`, 2026-12-09). Check it with `uv run hallmarked verify evidence/probe-offline --public-key keys/hallmarked.pub`; CI verifies every bundle under `evidence/` against that pinned key.
 
-| Block | Role in Hallmarked | Offline (echo), one uncommitted local run | Live |
+| Block | Role in Hallmarked | Offline (echo), `evidence/probe-offline` | Live |
 |---|---|---|---|
 | Execution | each reviewer and judge turn is `Agent.run` in its own process | worked (offline) | not yet run live |
 | Models | roster across providers | none to test offline | not yet run live |

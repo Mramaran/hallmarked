@@ -19,3 +19,12 @@ jobs:
       - run: uv run pytest -v
         env:
           HALLMARKED_SLOW: "1"
+      - name: Verify every committed evidence bundle against the pinned key
+        run: |
+          shopt -s nullglob
+          bundles=(evidence/*/)
+          if [ ${#bundles[@]} -eq 0 ]; then echo "no committed bundles"; exit 0; fi
+          for b in "${bundles[@]}"; do
+            echo "== $b"
+            uv run hallmarked verify "$b" --public-key keys/hallmarked.pub
+          done
