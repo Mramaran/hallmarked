@@ -322,4 +322,4 @@ HALLMARKED_SLOW=1 uv run pytest -v    # full suite, including tests that start r
 
 Tests build real throwaway git repositories; there are no mocks of git, no network access and no model calls. Tests marked `slow` start real worker and judge processes on the offline `echo` provider and are skipped unless `HALLMARKED_SLOW=1`. CI sets it and runs the full suite on Python 3.11 and 3.12.
 
-Licence: Apache-2.0.
+Licence: MIT.

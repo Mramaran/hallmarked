@@ -8,8 +8,7 @@ These steps are done by a person; nothing here posts on its own.
 
 - [ ] Make https://github.com/Mramaran/hallmarked public.
 - [ ] Record the 1–5 minute demo video and put its link (or file) in the body below.
-- [ ] License: that repository requires its shared MIT License; Hallmarked is Apache-2.0. Relicense to
-      MIT, or ask the maintainers whether Apache-2.0 is accepted, before opening the pull request.
+- [x] License: MIT, matching the shared license of that repository.
 
 ## 2. The branch
 
