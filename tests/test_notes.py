@@ -304,10 +304,14 @@ def test_usage_errors_exit_2(judged_live, scan_root, tmp_path):
     assert r.exit_code == 2
 
 
-def test_committed_recommendations_file_is_valid_and_empty():
+def test_committed_recommendations_cite_rows_of_the_committed_evidence():
     from pathlib import Path
-    text = (Path(__file__).resolve().parent.parent / "docs" / "WHAT_WE_LEARNED.recommendations.md").read_text()
-    assert check_recommendations(text, frozenset()) == []
+    from hallmarked.signing import load_key
+    repo = Path(__file__).resolve().parent.parent
+    text = (repo / "docs" / "WHAT_WE_LEARNED.recommendations.md").read_text()
+    n = build_notes(repo / "evidence", load_key(repo / "keys" / "hallmarked.pub"))
+    assert not n.excluded or all(e.path == "probe-offline" for e in n.excluded)
+    assert check_recommendations(text, n.row_ids) == []
 
 
 # -- canary, post and triage bundles -----------------------------------------------------------

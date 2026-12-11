@@ -15,25 +15,25 @@ What this repository does today: it checks a review file against a local git rep
 | Reputation report | implemented, offline only (echo); not yet run live |
 | Issue triage (`triage`) | implemented, offline only (echo and a recorded snapshot); not yet run live |
 | Approval-gated `post` | implemented, tested only against a replaced GitHub call; not yet run live |
-| Notes (`notes`: `BUILDING_BLOCKS_TESTED.md`, `WHAT_WE_LEARNED.md`) | implemented, offline only (echo bundles); not yet run live |
+| Notes (`notes`: `BUILDING_BLOCKS_TESTED.md`, `WHAT_WE_LEARNED.md`) | generated from the committed live and offline probe bundles |
 
-Building blocks (OpenMinion 0.1.25), one row each. The role column is what Hallmarked does; a fallback is a recorded route, never shown as the block working. Details and code links: [docs/SDK_WORKFLOW.md](docs/SDK_WORKFLOW.md). Every live column reads `not yet run live`: the probes have only run on the offline `echo` provider. The offline column is from the committed, signed probe bundle [`evidence/probe-offline`](evidence/probe-offline) (`hallmarked probe --allow-echo` with `rosters/example.yaml`, 2026-12-09). Check it with `uv run hallmarked verify evidence/probe-offline --public-key keys/hallmarked.pub`; CI verifies every bundle under `evidence/` against that pinned key.
+Building blocks (OpenMinion 0.1.25), one row each. The role column is what Hallmarked does; a fallback is a recorded route, never shown as the block working. Details and code links: [docs/SDK_WORKFLOW.md](docs/SDK_WORKFLOW.md). The live column is from the signed bundle [`evidence/probe-live`](evidence/probe-live) (2026-12-09, `rosters/live.yaml`: Gemini free tier and OpenRouter `:free` models), given as Gemini / OpenRouter. That run was on free tiers only and 12 of its 24 results failed on provider quotas (`rate limited`), not on the block; those cells are not yet measured. The offline column is from the committed, signed probe bundle [`evidence/probe-offline`](evidence/probe-offline) (`hallmarked probe --allow-echo` with `rosters/example.yaml`, 2026-12-09). Check it with `uv run hallmarked verify evidence/probe-offline --public-key keys/hallmarked.pub`; CI verifies every bundle under `evidence/` against that pinned key.
 
-| Block | Role in Hallmarked | Offline (echo), `evidence/probe-offline` | Live |
+| Block | Role in Hallmarked | Offline (echo), `evidence/probe-offline` | Live (Gemini / OpenRouter), `evidence/probe-live` |
 |---|---|---|---|
-| Execution | each reviewer and judge turn is `Agent.run` in its own process | worked (offline) | not yet run live |
-| Models | roster across providers | none to test offline | not yet run live |
-| Tools | read-only snapshot tools for reviewers | probe not run offline (needs a live provider) | not yet run live |
-| Structured output | own strict parser on `result.text`; `output_type` only probed | worked with workaround (offline) | not yet run live |
-| Permissions | `post` through `approval_callback` with a typed `yes` | probe not run offline (needs a live provider); `post` tested with a fake GitHub call | not yet run live |
-| Sessions | one session id per worker per job | worked (offline; content carry-over not checked) | not yet run live |
-| Skills | rubric `SKILL.md` ingested, admitted, named in the message | worked with workaround (offline) | not yet run live |
-| Memory | fallback: lessons file (a pinned memory block did not reach a turn in plan 0) | probe failed (offline), fallback used | not yet run live |
-| Tasks | fallback: printed crontab line (or `openminion cron create` when a daemon runs) | worked with workaround (offline) | not yet run live |
-| MCP | entry-point registrar behind `openminion mcp serve`; tools `openminion.tool.plugin.hallmarked.*` | worked with workaround (offline) | not yet run live |
-| Delegation | probe only | worked with workaround (offline) | not yet run live |
-| Daemon / HTTP | probe only | not run (no daemon) | not yet run live |
-| Diagnostics | `doctor --check-turn` preflight stored in every bundle | worked (offline) | not yet run live |
+| Execution | each reviewer and judge turn is `Agent.run` in its own process | worked (offline) | worked / worked |
+| Models | roster across providers | none to test offline | both providers answered a turn |
+| Tools | read-only snapshot tools for reviewers | probe not run offline (needs a live provider) | worked / worked |
+| Structured output | own strict parser on `result.text`; `output_type` only probed | worked with workaround (offline) | worked with workaround / worked with workaround (#1004) |
+| Permissions | `post` through `approval_callback` with a typed `yes` | probe not run offline (needs a live provider); `post` tested with a fake GitHub call | failed: rate limited / failed: the read-only tool's answer did not reach the reply (free model; unconfirmed) |
+| Sessions | one session id per worker per job | worked (offline; content carry-over not checked) | failed: rate limited / failed: store held 2 user and 1 assistant messages (second turn likely rate limited; unconfirmed) |
+| Skills | rubric `SKILL.md` ingested, admitted, named in the message | worked with workaround (offline) | failed: rate limited / failed: rate limited |
+| Memory | fallback: lessons file (a pinned memory block did not reach a turn in plan 0) | probe failed (offline), fallback used | failed: rate limited / failed: rate limited |
+| Tasks | fallback: printed crontab line (or `openminion cron create` when a daemon runs) | worked with workaround (offline) | worked with workaround / worked with workaround (cron run only queues without a daemon) |
+| MCP | entry-point registrar behind `openminion mcp serve`; tools `openminion.tool.plugin.hallmarked.*` | worked with workaround (offline) | worked with workaround / worked with workaround |
+| Delegation | probe only | worked with workaround (offline) | failed: rate limited / failed: rate limited |
+| Daemon / HTTP | probe only | not run (no daemon) | not run / not run (no daemon) |
+| Diagnostics | `doctor --check-turn` preflight stored in every bundle | worked (offline) | failed: rate limited / failed: rate limited (both worked in the smoke run minutes earlier) |
 
 The live phase is written down step by step in [docs/LIVE_RUNBOOK.md](docs/LIVE_RUNBOOK.md); results go into `docs/BUILDING_BLOCKS_TESTED.md` and `docs/WHAT_WE_LEARNED.md` only through `hallmarked notes`.
 
